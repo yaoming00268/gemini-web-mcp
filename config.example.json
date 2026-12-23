@@ -1,0 +1,50 @@
+{
+  "bridge_host": "127.0.0.1",
+  "bridge_port": 17865,
+  "gemini_base_url": "https://gemini.google.com/app",
+  "max_concurrency": 3,
+  "launch_stagger_ms": [1600, 4200],
+  "default_task_mode": "task",
+  "default_humanize_mode": "light",
+  "typing_profile": {
+    "preset": "natural",
+    "base_cpm": 300,
+    "jitter_ratio": 0.42,
+    "punctuation_pause_ms": [190, 480],
+    "sentence_pause_ms": [360, 860],
+    "newline_pause_ms": [550, 1280],
+    "thinking_pause_prob": 0.045,
+    "thinking_pause_ms": [420, 1550],
+    "typo_prob": 0.015,
+    "ime_chunk_chars": [1, 4],
+    "ime_compose_ms": [130, 390],
+    "pre_submit_pause_ms": [650, 1750],
+    "bezier_move_steps": 14
+  },
+  "default_keep_context": false,
+  "default_auto_delete_on_collect": true,
+  "response_stable_ms": 2800,
+  "default_timeout_secs": 300,
+  "auto_start_gui": true,
+  "max_crash_retries": 2,
+  "max_inline_response_chars": 12000,
+  "drive": {
+    "enabled": true,
+    "gdrive_bin": "gdrive",
+    "proxy": null,
+    "folder_id": null,
+    "folder_name": "GeminiWebMCP-Outputs",
+    "auto_threshold_chars": 16000,
+    "default_export_format": "md",
+    "poll_interval_secs": 5,
+    "poll_max_attempts": 12
+  },
+  "selectors": {
+    "input_box": [],
+    "send_button": [],
+    "stop_button": [],
+    "response_container": [],
+    "mode_button": [],
+    "new_chat_button": []
+  }
+}

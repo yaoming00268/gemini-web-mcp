@@ -1,0 +1,207 @@
+# gemini-web-mcp
+
+**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+A **Rust + pure SVG vector console + embedded Edge WebView2** MCP bridge that lets AI agents dispatch split subtasks in parallel to **Gemini Web Task Mode** (`https://gemini.google.com/app`) with human-like input pacing, agent-controlled context retention / remote chat cleanup, attachments, and Google Drive artifact collection.
+
+> **Platform & risk notice**: Embedded WebView2 currently targets **Windows 10/11 (x64)**. Using a real embedded browser with human-like typing cadence reduces obvious automation fingerprints, but no tool can guarantee zero risk under third-party account policies. You always sign in and solve any verification manually.
+
+## Core Features
+
+1. **Gemini Web Task Mode & Human-like Input**
+   - `humanizer.rs`: `none` / `light` / `natural` prompt softening that preserves code blocks, inline code, and URLs verbatim.
+   - `typing.rs`: Log-skewed keystroke intervals, punctuation/sentence/newline pauses, thinking pauses, Chinese IME (`compositionstart`/`update`/`end`) chunks, optional outside-code-fence typo + backspace correction, pre-submit pause, cubic Bézier pointer trajectory, and atomic `PasteText` for URLs (no character-by-character URL typos).
+   - Independent bilingual mode switching for `task` (the composer `对话 | 任务` segmented toggle — distinct from sidebar `/agent`), `agent`, `deep_research`, `canvas`, `thinking`, `pro`, `flash`, `fast`, and `default`, plus selector overrides and DOM probing (`probe`).
+2. **Parallel DAG Execution & Anti-Crash Cleanup**
+   - `depends_on` dependency ordering with cycle detection, upstream output injection, and configurable concurrency (`max_concurrency`, default `3`, range `1–8`) with staggered launch jitter.
+   - **Durable harvest before deletion**: outputs are saved locally with SHA-256 verification before any remote chat is deleted.
+   - **Agent decides retention per conversation**: `keep_context: false` (default) deletes the remote chat promptly after harvest to prevent browser bloat; `keep_context: true` keeps the live `gemini_url` open for multi-turn `gemini_send_followup`. Flip anytime with `gemini_set_context_policy` / `gemini_delete_conversation`.
+3. **Embedded Edge WebView2 Browser (Headless-by-Default Daemon)**
+   - No Playwright, Selenium, `--enable-automation`, or headless Chrome.
+   - Shared persistent WebView2 profile for manual Google sign-in, 2FA/CAPTCHA handling, and inspecting any conversation link.
+   - Agents operate through the silent background daemon (`daemon`) without opening a GUI window; the vector console (`gui` / `cli show`) is strictly on-demand, and clicking `X` hides it back to the background.
+4. **Pure SVG Vector Console GUI**
+   - Zero external CDN or bitmap dependencies: interactive task DAG, concurrency & harvest ring gauges, typing-interval waveform & Bézier cursor plot, live conversation pool cards, humanizer dry-run sandbox, Google Drive collector panel, and settings/MCP snippet generator.
+5. **Attachments, Google Drive & Compact Context APIs**
+   - Send local files (`--attach`), images (`--image`), Drive files fetched via WebView2 (`--drive-file`), or pasted Drive links (`--drive-link`). Injection tries `ClipboardEvent('paste')` first, then falls back automatically to `DragEvent('drop')` and `<input type="file">`.
+   - Extracts returned Google Drive / Docs links anywhere in Gemini's reply (bare text, CJK prose without spaces, markdown links, `<a href>` anchors, `google.com/url?q=` redirects, and open shadow DOM), skipping non-exportable folder links.
+   - `drive.rs` wraps the local `gdrive` CLI (read-only operations, never `empty-trash`) with optional per-subprocess `drive.proxy` injection so you don't need a global/TUN proxy, plus direct WebView2 export (`fetch_drive_via_webview`) for explicit Drive/Docs URLs or IDs.
+   - `gemini_health` (`GET /api/health`) and `gemini_list_conversations` (`GET /api/conversations`) return **compact summaries by default** to keep agent context windows lean; opt in via `include_conversations`, `events_limit`, `include_config`, `full=true`, or `include_details=true`.
+
+## Installation
+
+### 1. Prerequisites
+
+- **Windows 10/11 (x64)**
+- **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and most Windows 10 systems)
+- **Rust toolchain (stable)** — install from [rustup.rs](https://rustup.rs/)
+- **Visual Studio Build Tools** with the **Desktop development with C++** workload (MSVC `x64` toolchain + Windows SDK)
+- *(Optional)* **`gdrive` CLI** in `PATH` (or configured via `drive.gdrive_bin`) for Drive folder listing and tag-based search
+
+### 2. Clone & Build
+
+```powershell
+git clone https://github.com/yaoming00268/gemini-web-mcp.git
+cd gemini-web-mcp
+cargo build --release
+```
+
+The compiled executable is at:
+
+```text
+target\release\gemini-web-mcp.exe
+```
+
+*(Optional)* Install onto your Cargo `bin` path:
+
+```powershell
+cargo install --path . --locked
+```
+
+### 3. Verify Build & Tests *(optional)*
+
+```powershell
+cargo test --no-fail-fast
+cargo clippy --all-targets -- -D warnings
+```
+
+### 4. Install the Local Skill Bundle *(optional)*
+
+```powershell
+.\target\release\gemini-web-mcp.exe cli install-skill
+# Or specify a custom destination:
+.\target\release\gemini-web-mcp.exe cli install-skill --target "$env:USERPROFILE\.gemini\config\skills\gemini-web-worker"
+```
+
+This copies `skills/gemini-web-worker/` and writes `bin-path.txt` so `scripts/gwm.ps1` automatically locates your built binary.
+
+### 5. Register as an MCP Server
+
+Add the server to your MCP client configuration (replace the path with your actual checkout or `cargo install` path):
+
+```json
+{
+  "mcpServers": {
+    "gemini-web-mcp": {
+      "command": "C:\\path\\to\\gemini-web-mcp\\target\\release\\gemini-web-mcp.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Pass `"args": ["mcp", "--no-autostart"]` if you prefer not to auto-start the hidden background daemon on the first tool call.
+
+### 6. First-Time Google Sign-In
+
+```powershell
+.\target\release\gemini-web-mcp.exe gui
+```
+
+Sign in to `https://gemini.google.com/app` manually inside the embedded browser pane (and solve any 2FA/CAPTCHA if prompted). Closing the window (`X`) hides it back to the background daemon; subsequent MCP/CLI calls work headlessly without reopening the window.
+
+### 7. Optional Configuration (`config.json`)
+
+Copy [config.example.json](config.example.json) to `%LOCALAPPDATA%\gemini-web-mcp\config.json` (created automatically on first run) to tune concurrency, typing cadence, selectors, or per-subprocess Google Drive proxy:
+
+```json
+{
+  "drive": {
+    "enabled": true,
+    "gdrive_bin": "gdrive",
+    "proxy": "http://127.0.0.1:8086",
+    "default_export_format": "md"
+  }
+}
+```
+
+Setting `drive.proxy` injects `HTTP_PROXY` / `HTTPS_PROXY` only into the `gdrive` child process without enabling a system-wide proxy.
+
+## Quick Start (CLI)
+
+```powershell
+# Background daemon (auto-started by MCP/CLI when needed)
+.\target\release\gemini-web-mcp.exe daemon
+
+# On-demand vector console GUI
+.\target\release\gemini-web-mcp.exe gui
+.\target\release\gemini-web-mcp.exe cli show
+.\target\release\gemini-web-mcp.exe cli hide
+.\target\release\gemini-web-mcp.exe cli shutdown
+
+# Compact status (opt in with --conversations, --events N, --config, or --full)
+.\target\release\gemini-web-mcp.exe cli status
+.\target\release\gemini-web-mcp.exe cli list
+.\target\release\gemini-web-mcp.exe cli list --details
+
+# Dry-run humanizer & typing telemetry
+.\target\release\gemini-web-mcp.exe cli preview --prompt "Summarize architecture trade-offs" --humanize light --typing natural
+
+# Task mode with pasted file, image, Drive file, and Drive link
+.\target\release\gemini-web-mcp.exe cli submit --mode task `
+  --attach .\notes.md `
+  --image .\diagram.png `
+  --drive-file "https://docs.google.com/document/d/<FILE_ID>/edit" `
+  --drive-link "https://drive.google.com/file/d/<FILE_ID>/view" `
+  --wait --prompt "Summarize the attached materials and highlight key risks"
+
+# Multi-turn conversation (keep context, follow up, then flip policy & delete)
+.\target\release\gemini-web-mcp.exe cli submit --title "Design" --mode task --keep-context --wait --prompt "Draft module boundaries"
+.\target\release\gemini-web-mcp.exe cli send <conv_id> --wait --prompt "Expand error-handling strategy"
+.\target\release\gemini-web-mcp.exe cli policy <conv_id> --keep false
+.\target\release\gemini-web-mcp.exe cli delete <conv_id>
+
+# Parallel DAG batch
+.\target\release\gemini-web-mcp.exe cli batch --file subtasks.json --wait
+
+# Collect large output from Google Drive
+.\target\release\gemini-web-mcp.exe cli drive-collect --tag GWM-<subtask_id> --format md
+.\target\release\gemini-web-mcp.exe cli drive-collect --file "https://docs.google.com/document/d/<FILE_ID>/edit" --format txt
+
+# Inspect / focus tab or run DOM selector diagnostics
+.\target\release\gemini-web-mcp.exe cli open <conv_id>
+.\target\release\gemini-web-mcp.exe cli probe
+```
+
+## MCP Tools (17)
+
+| Tool | Purpose |
+| --- | --- |
+| `gemini_health` | Daemon, login, slot counts, latest DOM probe, and Drive status (compact by default; optional `include_conversations`, `events_limit`, `include_config`, `full`) |
+| `gemini_list_modes` | Supported modes, humanization levels, and typing presets |
+| `gemini_preview_humanize` | Dry-run humanizer + typing cadence telemetry |
+| `gemini_submit_subtask` | Dispatch one subtask (`task_mode`, `keep_context`, `drive_output`, `attachments`, `wait`) |
+| `gemini_batch_dispatch` | Dispatch parallel DAG batch (`parent_task_id`, `subtasks[]`, `wait_all`) |
+| `gemini_list_conversations` | List tracked conversations as compact summaries (optional `parent_task_id`, `state`, `include_details`) |
+| `gemini_get_conversation` | Fetch one conversation with paged response output and telemetry |
+| `gemini_wait_for_conversation` | Wait for a single conversation or batch to finish |
+| `gemini_send_followup` | Continue inside a kept conversation |
+| `gemini_collect_result` | Force local harvest + SHA-256 artifact backup |
+| `gemini_set_context_policy` | Switch `keep_context` / `auto_delete_on_collect` |
+| `gemini_delete_conversation` | Delete remote Gemini chat (optionally purge local record) |
+| `gemini_focus_conversation` | Focus a conversation tab (or `__login__`) in the GUI |
+| `gemini_probe_dom` | Run DOM selector & login/CAPTCHA/rate-limit probe |
+| `gemini_drive_list` | Read-only Drive listing/search via `gdrive` CLI |
+| `gemini_drive_collect` | Collect Drive/Docs artifact (WebView2 direct export or `gdrive` CLI) |
+| `gemini_update_config` | Inspect/update runtime configuration |
+
+## Upgrade & Uninstall
+
+**Upgrade** (stop the running daemon first so the executable can be replaced cleanly):
+
+```powershell
+.\target\release\gemini-web-mcp.exe cli shutdown
+git pull
+cargo build --release
+.\target\release\gemini-web-mcp.exe cli install-skill
+```
+
+**Uninstall**:
+
+1. Stop the daemon: `.\target\release\gemini-web-mcp.exe cli shutdown`
+2. Remove the MCP server entry from your client config.
+3. Optionally delete `%LOCALAPPDATA%\gemini-web-mcp\` (local config, profiles, state, artifacts) and your installed skill folder (`%USERPROFILE%\.gemini\config\skills\gemini-web-worker`).
+
+## License
+
+[MIT](LICENSE)

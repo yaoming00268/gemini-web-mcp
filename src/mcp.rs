@@ -1,0 +1,667 @@
+use crate::bridge_http::{connect_or_autostart, urlencoding_encode, BridgeClient};
+use crate::config::{AppConfig, HumanizeMode, TypingPreset};
+use crate::drive::{ensure_artifact_subdir, DriveCollector};
+use crate::humanizer::humanize_prompt;
+use crate::models::DriveOutputMode;
+use crate::typing::build_typing_plan;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+
+const PROTOCOL_VERSION: &str = "2025-03-26";
+
+pub fn tool_definitions() -> Value {
+    let mut tools = Vec::new();
+    tools.push(json!({
+        "name": "gemini_health",
+        "description": "Check Gemini Web MCP daemon status, embedded WebView2 login state, concurrency slot usage, conversation counts, latest DOM probe, and Google Drive availability. Returns a compact summary by default; pass include_conversations, events_limit, include_config, or full=true for expanded details.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_conversations": { "type": "boolean", "default": false, "description": "Include compact ConversationSummary entries." },
+                "events_limit": { "type": "integer", "minimum": 0, "maximum": 400, "default": 0, "description": "Include the most recent N event entries (0 omits events)." },
+                "include_config": { "type": "boolean", "default": false, "description": "Include runtime AppConfig in the response." },
+                "full": { "type": "boolean", "default": false, "description": "Return the full legacy DashboardSnapshot including all conversation turns and telemetry." }
+            },
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_list_modes",
+        "description": "List supported Gemini Web task/tool modes, humanization levels, and typing cadence presets.",
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    }));
+    tools.push(json!({
+        "name": "gemini_preview_humanize",
+        "description": "Dry-run preview of prompt humanization, optional Google Drive export instruction, and human-like typing schedule telemetry (no browser interaction).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string", "description": "Subtask prompt drafted by the agent." },
+                "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
+                "typing_preset": { "type": "string", "enum": ["natural", "careful", "brisk", "stealth"] },
+                "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
+                "subtask_id": { "type": "string" },
+                "drive_folder_id": { "type": "string" },
+                "expected_output_format": { "type": "string" }
+            },
+            "required": ["prompt"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_submit_subtask",
+        "description": "Dispatch one agent-authored subtask to a new parallel Gemini Web conversation using human-like typing cadence and task mode. Set keep_context=true if you plan to continue with follow-ups; otherwise leave false so the remote chat is promptly deleted after durable local harvest.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string" },
+                "title": { "type": "string" },
+                "parent_task_id": { "type": "string" },
+                "subtask_id": { "type": "string" },
+                "task_mode": { "type": "string", "description": "default | fast | flash | thinking | pro | task | agent | deep_research | canvas (task = composer 对话/任务 toggle, distinct from sidebar agent)" },
+                "keep_context": { "type": "boolean", "description": "Agent decides whether to keep remote chat context for follow-ups." },
+                "auto_delete_on_collect": { "type": "boolean" },
+                "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
+                "typing_preset": { "type": "string", "enum": ["natural", "careful", "brisk", "stealth"] },
+                "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
+                "drive_folder_id": { "type": "string" },
+                "expected_output_format": { "type": "string" },
+                "attachments": {
+                    "type": "array",
+                    "description": "Files, images, or Google Drive files to paste/attach into the Gemini Web composer.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["auto", "file", "image", "drive", "drive_link"] },
+                            "path": { "type": "string", "description": "Local file or image path pasted via ClipboardEvent('paste')." },
+                            "drive_url": { "type": "string", "description": "Google Drive/Docs URL or file ID (fetched via WebView2 and pasted, or linked)." },
+                            "filename": { "type": "string" },
+                            "mime_type": { "type": "string" }
+                        }
+                    }
+                },
+                "timeout_secs": { "type": "integer", "minimum": 15 },
+                "wait": { "type": "boolean", "default": false },
+                "wait_timeout_secs": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["prompt"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_batch_dispatch",
+        "description": "Dispatch multiple agent-split subtasks in parallel with optional depends_on DAG ordering and upstream output injection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "parent_task_id": { "type": "string" },
+                "wait_all": { "type": "boolean", "default": false },
+                "wait_timeout_secs": { "type": "integer", "minimum": 1 },
+                "subtasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "subtask_id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "task_mode": { "type": "string" },
+                            "keep_context": { "type": "boolean" },
+                            "auto_delete_on_collect": { "type": "boolean" },
+                            "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
+                            "typing_preset": { "type": "string", "enum": ["natural", "careful", "brisk", "stealth"] },
+                            "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
+                            "drive_folder_id": { "type": "string" },
+                            "attachments": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": { "type": "string", "enum": ["auto", "file", "image", "drive", "drive_link"] },
+                                        "path": { "type": "string" },
+                                        "drive_url": { "type": "string" },
+                                        "filename": { "type": "string" },
+                                        "mime_type": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "depends_on": { "type": "array", "items": { "type": "string" } },
+                            "inject_upstream_outputs": { "type": "boolean" },
+                            "priority": { "type": "integer" },
+                            "timeout_secs": { "type": "integer" }
+                        },
+                        "required": ["prompt"]
+                    }
+                }
+            },
+            "required": ["subtasks"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_list_conversations",
+        "description": "List tracked Gemini Web conversations as compact summaries (live URLs, status, keep_context policy, deletion state, turn count, response size, Drive refs, and artifact paths). Pass include_details=true for full records.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "parent_task_id": { "type": "string" },
+                "state": { "type": "string" },
+                "include_details": { "type": "boolean", "default": false, "description": "Return full ConversationRecord entries including prompts, turns, and typing telemetry." }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_get_conversation",
+        "description": "Fetch details, exact Gemini URL, collected output (supports paging for large responses), typing telemetry, and Drive artifact metadata for one conversation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conv_id": { "type": "string" },
+                "include_full_output": { "type": "boolean", "default": false },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["conv_id"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_wait_for_conversation",
+        "description": "Wait until a conversation (conv_id) or an entire batch (parent_task_id) reaches a terminal state.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conv_id": { "type": "string" },
+                "parent_task_id": { "type": "string" },
+                "timeout_secs": { "type": "integer", "minimum": 1, "default": 180 }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_send_followup",
+        "description": "Continue working inside an existing kept Gemini Web conversation, reusing its context with human-like typing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conv_id": { "type": "string" },
+                "prompt": { "type": "string" },
+                "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
+                "keep_context": { "type": "boolean" },
+                "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
+                "drive_folder_id": { "type": "string" },
+                "attachments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["auto", "file", "image", "drive", "drive_link"] },
+                            "path": { "type": "string" },
+                            "drive_url": { "type": "string" },
+                            "filename": { "type": "string" },
+                            "mime_type": { "type": "string" }
+                        }
+                    }
+                },
+                "wait": { "type": "boolean", "default": false },
+                "wait_timeout_secs": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["conv_id", "prompt"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_collect_result",
+        "description": "Force harvest/re-harvest the latest response from an open Gemini Web conversation into durable local artifact storage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "conv_id": { "type": "string" } },
+            "required": ["conv_id"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_set_context_policy",
+        "description": "Explicitly decide whether to keep a conversation's context or allow remote deletion after collection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conv_id": { "type": "string" },
+                "keep_context": { "type": "boolean" },
+                "auto_delete_on_collect": { "type": "boolean" }
+            },
+            "required": ["conv_id", "keep_context"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_delete_conversation",
+        "description": "Delete a conversation on Gemini Web (backs up any un-saved output locally first unless force=true) and free its embedded browser tab slot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conv_id": { "type": "string" },
+                "force": { "type": "boolean", "default": false },
+                "purge_local_record": { "type": "boolean", "default": false }
+            },
+            "required": ["conv_id"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_focus_conversation",
+        "description": "Bring the embedded browser viewport to a specific conversation URL (or '__login__' for manual Google sign-in / CAPTCHA handling).",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "conv_id": { "type": "string", "default": "__login__" } }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_probe_dom",
+        "description": "Inspect the active or specified Gemini Web tab for login state, CAPTCHA/rate-limit banners, matched selectors, and live URL.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "conv_id": { "type": "string" } }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_drive_list",
+        "description": "Read-only search or listing of Google Drive output files using the local gdrive CLI.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder_id": { "type": "string" },
+                "query": { "type": "string" },
+                "max": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_drive_collect",
+        "description": "Collect a large subtask artifact from Google Drive via gdrive CLI (by file_id, drive_url, or artifact_tag) and export/download it locally.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_id": { "type": "string" },
+                "drive_url": { "type": "string" },
+                "artifact_tag": { "type": "string" },
+                "query": { "type": "string" },
+                "folder_id": { "type": "string" },
+                "export_format": { "type": "string", "description": "md | txt | html | csv | tsv | pdf | docx" },
+                "conv_id": { "type": "string" }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_update_config",
+        "description": "Update runtime configuration (max_concurrency, default_task_mode, default_humanize_mode, typing_preset, base_cpm, typo_prob, drive settings, selector overrides).",
+        "inputSchema": { "type": "object", "additionalProperties": true }
+    }));
+    Value::Array(tools)
+}
+
+/// Run MCP JSON-RPC 2.0 server over stdin/stdout (newline-delimited messages).
+pub fn run_stdio_server(cfg: AppConfig, allow_autostart: bool) -> Result<()> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                writeln!(out, "{err_resp}")?;
+                out.flush()?;
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no `id` and expect no reply.
+        if id.is_none() {
+            continue;
+        }
+        let id = id.unwrap();
+
+        let response = match method {
+            "initialize" => {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": {
+                            "name": "gemini-web-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "resources/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "resources": [] }
+            }),
+            "prompts/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": [] }
+            }),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match dispatch_tool_call(&cfg, allow_autostart, name, &args) {
+                    Ok(data) => {
+                        let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "structuredContent": data,
+                                "isError": false
+                            }
+                        })
+                    }
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("Error: {e}") }],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {other}") }
+            }),
+        };
+
+        writeln!(out, "{response}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+pub fn dispatch_tool_call(
+    cfg: &AppConfig,
+    allow_autostart: bool,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    // Pure local tools that work even when the GUI daemon is stopped.
+    match name {
+        "gemini_list_modes" => {
+            return Ok(json!({
+                "task_modes": [
+                    { "key": "default", "label": "默认模式" },
+                    { "key": "fast", "label": "极速模式" },
+                    { "key": "flash", "label": "Flash" },
+                    { "key": "thinking", "label": "深度思考" },
+                    { "key": "pro", "label": "Pro" },
+                    { "key": "task", "label": "任务模式" },
+                    { "key": "agent", "label": "Agent 模式" },
+                    { "key": "deep_research", "label": "Deep Research" },
+                    { "key": "canvas", "label": "Canvas 画布" }
+                ],
+                "humanize_modes": ["none", "light", "natural"],
+                "typing_presets": ["natural", "careful", "brisk", "stealth"],
+                "drive_output_modes": ["off", "auto", "force"]
+            }));
+        }
+        "gemini_preview_humanize" => {
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("prompt is required"))?;
+            let hmode = match args.get("humanize_mode") {
+                None | Some(Value::Null) => cfg.default_humanize_mode,
+                Some(Value::String(s)) => HumanizeMode::parse(s)
+                    .ok_or_else(|| anyhow::anyhow!("invalid humanize_mode: {s}"))?,
+                Some(other) => {
+                    anyhow::bail!("invalid humanize_mode: expected string, got {other}")
+                }
+            };
+            let preset = match args.get("typing_preset") {
+                None | Some(Value::Null) => cfg.typing_profile.preset,
+                Some(Value::String(s)) => TypingPreset::parse(s)
+                    .ok_or_else(|| anyhow::anyhow!("invalid typing_preset: {s}"))?,
+                Some(other) => {
+                    anyhow::bail!("invalid typing_preset: expected string, got {other}")
+                }
+            };
+            let dmode = match args.get("drive_output") {
+                None | Some(Value::Null) => DriveOutputMode::Auto,
+                Some(Value::String(s)) => DriveOutputMode::parse(s)
+                    .ok_or_else(|| anyhow::anyhow!("invalid drive_output: {s}"))?,
+                Some(other) => {
+                    anyhow::bail!("invalid drive_output: expected string, got {other}")
+                }
+            };
+            let tag = args
+                .get("subtask_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("preview");
+            let folder = args.get("drive_folder_id").and_then(|v| v.as_str());
+            let fmt = args.get("expected_output_format").and_then(|v| v.as_str());
+            let seed = fastrand::u64(..);
+            let h = humanize_prompt(prompt, hmode, dmode, &cfg.drive, tag, fmt, folder, seed);
+            let plan = build_typing_plan(&h.output, &preset.profile(), seed.wrapping_add(7));
+            return Ok(json!({
+                "humanized": h,
+                "typing_telemetry": plan.telemetry,
+                "step_count": plan.steps.len()
+            }));
+        }
+        "gemini_drive_list" => {
+            if let Some(client) = BridgeClient::from_env_or_discovery(&cfg.data_dir) {
+                if client.get("/api/health").is_ok() {
+                    return client.post("/api/drive/list", args);
+                }
+            }
+            let collector = DriveCollector::new(cfg.drive.clone());
+            let folder = args.get("folder_id").and_then(|v| v.as_str());
+            let query_s = args.get("query").and_then(|v| v.as_str());
+            let max = args.get("max").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            let items = if let Some(q) = query_s.filter(|s| !s.trim().is_empty()) {
+                collector.search_by_name(q, folder)?
+            } else {
+                collector.list_folder(folder, max)?
+            };
+            return Ok(json!({ "ok": true, "data": items }));
+        }
+        "gemini_drive_collect" if args.get("conv_id").and_then(|v| v.as_str()).is_none() => {
+            if let Some(client) = BridgeClient::from_env_or_discovery(&cfg.data_dir) {
+                if client.get("/api/health").is_ok() {
+                    return client.post("/api/drive/collect", args);
+                }
+            }
+            let has_explicit_ref = args
+                .get("file_id")
+                .or_else(|| args.get("drive_url"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if allow_autostart && has_explicit_ref {
+                if let Ok(client) = connect_or_autostart(cfg, true) {
+                    return client.post("/api/drive/collect", args);
+                }
+            }
+            let collector = DriveCollector::new(cfg.drive.clone());
+            let file_ref = args
+                .get("file_id")
+                .or_else(|| args.get("drive_url"))
+                .and_then(|v| v.as_str());
+            let tag = args
+                .get("artifact_tag")
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str());
+            let folder = args.get("folder_id").and_then(|v| v.as_str());
+            let fmt = args.get("export_format").and_then(|v| v.as_str());
+            let out_dir = ensure_artifact_subdir(&cfg.data_dir);
+            let dref = collector.resolve_and_collect(file_ref, tag, folder, &out_dir, fmt)?;
+            let preview = DriveCollector::read_text_preview(&dref.local_path, 4000);
+            return Ok(json!({ "ok": true, "data": dref, "preview": preview }));
+        }
+        "gemini_health" => {
+            let mut q = Vec::new();
+            if opt_bool_arg(args, "full")? == Some(true) {
+                q.push("full=true".to_string());
+            } else {
+                if let Some(v) = opt_bool_arg(args, "include_conversations")? {
+                    q.push(format!("include_conversations={v}"));
+                }
+                if let Some(v) = opt_bool_arg(args, "include_config")? {
+                    q.push(format!("include_config={v}"));
+                }
+                if let Some(n) = opt_u64_arg(args, "events_limit")? {
+                    if n > 400 {
+                        anyhow::bail!("invalid events_limit: {n} (expected 0..=400)");
+                    }
+                    q.push(format!("events_limit={n}"));
+                }
+            }
+            let path = if q.is_empty() {
+                "/api/health".to_string()
+            } else {
+                format!("/api/health?{}", q.join("&"))
+            };
+            if let Some(client) = BridgeClient::from_env_or_discovery(&cfg.data_dir) {
+                if let Ok(v) = client.get(&path) {
+                    return Ok(v.get("data").cloned().unwrap_or(v));
+                }
+            }
+            let (drive_ok, drive_ver) = DriveCollector::new(cfg.drive.clone()).probe_version();
+            return Ok(json!({
+                "daemon_running": false,
+                "message": "GUI daemon is not running yet. Launch `gemini-web-mcp gui` to sign in and view embedded Gemini Web tabs.",
+                "drive_available": drive_ok,
+                "drive_version": drive_ver,
+                "data_dir": cfg.data_dir
+            }));
+        }
+        _ => {}
+    }
+
+    let client = connect_or_autostart(cfg, allow_autostart)?;
+    match name {
+        "gemini_submit_subtask" => client.post("/api/subtasks", args),
+        "gemini_batch_dispatch" => client.post("/api/batch", args),
+        "gemini_list_conversations" => {
+            let mut q = Vec::new();
+            if let Some(p) = args.get("parent_task_id").and_then(|v| v.as_str()) {
+                q.push(format!("parent_task_id={}", urlencoding_encode(p)));
+            }
+            if let Some(s) = args.get("state").and_then(|v| v.as_str()) {
+                q.push(format!("state={}", urlencoding_encode(s)));
+            }
+            if let Some(d) = opt_bool_arg(args, "include_details")? {
+                q.push(format!("include_details={d}"));
+            }
+            let path = if q.is_empty() {
+                "/api/conversations".to_string()
+            } else {
+                format!("/api/conversations?{}", q.join("&"))
+            };
+            client.get(&path)
+        }
+        "gemini_get_conversation" => {
+            let cid = args
+                .get("conv_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("conv_id is required"))?;
+            let mut resp = client.get(&format!("/api/conversations/{}", urlencoding_encode(cid)))?;
+            let include_full = args
+                .get("include_full_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|x| x as usize)
+                .unwrap_or(cfg.max_inline_response_chars);
+
+            if !include_full {
+                if let Some(data) = resp.get_mut("data").and_then(|v| v.as_object_mut()) {
+                    if let Some(text) = data.get("latest_response").and_then(|v| v.as_str()) {
+                        let chars: Vec<char> = text.chars().collect();
+                        if chars.len() > limit || offset > 0 {
+                            let end = (offset + limit).min(chars.len());
+                            let slice: String = if offset < chars.len() {
+                                chars[offset..end].iter().collect()
+                            } else {
+                                String::new()
+                            };
+                            data.insert("latest_response".into(), Value::String(slice));
+                            data.insert("response_truncated".into(), Value::Bool(end < chars.len()));
+                            data.insert("total_response_chars".into(), json!(chars.len()));
+                            data.insert("offset".into(), json!(offset));
+                            data.insert("returned_chars".into(), json!(end.saturating_sub(offset)));
+                        }
+                    }
+                    // Also cap historical turn bodies so multi-turn transcripts don't blow up context.
+                    if let Some(turns) = data.get_mut("turns").and_then(|v| v.as_array_mut()) {
+                        let turn_cap = limit.min(1000);
+                        for t in turns.iter_mut() {
+                            if let Some(rt) = t.get("response_text").and_then(|v| v.as_str()) {
+                                if rt.chars().count() > turn_cap {
+                                    let short: String = rt.chars().take(turn_cap).collect();
+                                    t["response_text"] = Value::String(format!("{short}... [truncated; pass include_full_output=true]"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(resp)
+        }
+        "gemini_wait_for_conversation" => client.post("/api/wait", args),
+        "gemini_send_followup" => client.post("/api/followup", args),
+        "gemini_collect_result" => client.post("/api/collect", args),
+        "gemini_set_context_policy" => client.post("/api/policy", args),
+        "gemini_delete_conversation" => client.post("/api/delete", args),
+        "gemini_focus_conversation" => client.post("/api/focus", args),
+        "gemini_probe_dom" => client.post("/api/probe", args),
+        "gemini_drive_list" => client.post("/api/drive/list", args),
+        "gemini_drive_collect" => client.post("/api/drive/collect", args),
+        "gemini_update_config" => client.post("/api/config", args),
+        other => Err(anyhow::anyhow!("unknown tool: {other}")),
+    }
+}
+
+fn opt_bool_arg(args: &Value, field: &str) -> Result<Option<bool>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(other) => anyhow::bail!("invalid {field}: expected boolean, got {other}"),
+    }
+}
+
+fn opt_u64_arg(args: &Value, field: &str) -> Result<Option<u64>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("invalid {field}: expected non-negative integer, got {n}")),
+        Some(other) => anyhow::bail!("invalid {field}: expected non-negative integer, got {other}"),
+    }
+}

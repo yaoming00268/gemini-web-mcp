@@ -1,0 +1,38 @@
+[package]
+name = "gemini-web-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Rust + vector GUI MCP bridge for Gemini Web task mode with embedded WebView2 browser, human-like typing, parallel conversation pool, and Google Drive artifact collection"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/yaoming00268/gemini-web-mcp"
+homepage = "https://github.com/yaoming00268/gemini-web-mcp"
+
+[lib]
+name = "gemini_web_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gemini-web-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = { version = "0.4.45", features = ["serde"] }
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+fastrand = "2.5.0"
+hex = "0.4.3"
+http = "1.5.0"
+parking_lot = "0.12.5"
+regex = "1.13.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+url = "2.5.9"
+uuid = { version = "1.26.1", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tao = "0.37.1"
+wry = { version = "0.57.0", features = ["devtools"] }
