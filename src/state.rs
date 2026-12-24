@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::models::{
     ConversationRecord, ConversationState, ConversationSummary, DashboardSnapshot, DomProbeResult,
-    EventEntry, HealthSummary,
+    EventEntry, FallbackSignal, HealthSummary,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -15,6 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const MAX_EVENTS: usize = 400;
+
+#[derive(Debug, Serialize)]
+struct PersistedStateRef<'a> {
+    conversations: &'a [ConversationRecord],
+    next_event_id: u64,
+    events: Vec<&'a EventEntry>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedState {
@@ -32,8 +39,12 @@ struct Inner {
     logged_in: bool,
     login_status_note: String,
     last_probe: Option<DomProbeResult>,
-    drive_available: bool,
+    drive_cli_installed: bool,
+    drive_cli_authenticated: bool,
+    drive_auth_note: Option<String>,
     drive_version: Option<String>,
+    open_tabs: usize,
+    visible_tabs: usize,
     driver_kind: String,
 }
 
@@ -93,8 +104,12 @@ impl AppStore {
                 logged_in: false,
                 login_status_note: "等待检查登录状态 / Sign-in not checked yet".into(),
                 last_probe: None,
-                drive_available: false,
+                drive_cli_installed: false,
+                drive_cli_authenticated: false,
+                drive_auth_note: None,
                 drive_version: None,
+                open_tabs: 0,
+                visible_tabs: 0,
                 driver_kind: driver_kind.into(),
             })),
             persist_lock: Arc::new(parking_lot::Mutex::new(())),
@@ -130,21 +145,57 @@ impl AppStore {
 
     pub fn set_drive_status(&self, available: bool, version: Option<String>) {
         let mut g = self.inner.write();
-        g.drive_available = available;
+        g.drive_cli_installed = available;
+        g.drive_cli_authenticated = available;
+        g.drive_auth_note = None;
         g.drive_version = version;
+        drop(g);
+        self.bump_revision();
+    }
+
+    pub fn set_drive_probe_status(&self, status: crate::drive::DriveProbeStatus) {
+        let mut g = self.inner.write();
+        g.drive_cli_installed = status.installed;
+        g.drive_cli_authenticated = status.authenticated;
+        g.drive_auth_note = status.auth_note;
+        g.drive_version = status.version;
         drop(g);
         self.bump_revision();
     }
 
     pub fn set_login_state(&self, logged_in: bool, note: impl Into<String>, probe: Option<DomProbeResult>) {
         let mut g = self.inner.write();
-        g.logged_in = logged_in;
-        g.login_status_note = note.into();
         if let Some(p) = probe {
+            // An empty/unloaded background tab probe (blank title, no input, no wall) must NOT
+            // clobber an already-verified signed-in state during concurrent tab launches.
+            let is_unloaded_blank = !p.logged_in
+                && !p.login_wall
+                && !p.challenge_wall
+                && !p.rate_limited
+                && !p.input_found
+                && p.title.trim().is_empty();
+            if is_unloaded_blank && g.logged_in {
+                return;
+            }
+            // Keep top-level logged_in strictly consistent with the stored probe snapshot.
+            g.logged_in = logged_in && p.logged_in && !p.login_wall;
             g.last_probe = Some(p);
+        } else {
+            g.logged_in = logged_in;
         }
+        g.login_status_note = note.into();
         drop(g);
         self.bump_revision();
+    }
+
+    pub fn set_tab_render_stats(&self, open_tabs: usize, visible_tabs: usize) {
+        let mut g = self.inner.write();
+        if g.open_tabs != open_tabs || g.visible_tabs != visible_tabs {
+            g.open_tabs = open_tabs;
+            g.visible_tabs = visible_tabs;
+            drop(g);
+            self.bump_revision();
+        }
     }
 
     pub fn set_active_conv(&self, conv_id: Option<String>) {
@@ -189,12 +240,13 @@ impl AppStore {
         let (path, payload) = {
             let g = self.inner.read();
             let path = AppConfig::state_path(&g.config.data_dir);
-            let ps = PersistedState {
-                conversations: g.conversations.clone(),
+            let ps = PersistedStateRef {
+                conversations: &g.conversations,
                 next_event_id: g.next_event_id,
-                events: g.events.iter().cloned().collect(),
+                events: g.events.iter().collect(),
             };
-            (path, serde_json::to_string_pretty(&ps)?)
+            // Compact JSON reduces CPU serialization time and disk footprint vs pretty-printed.
+            (path, serde_json::to_vec(&ps)?)
         };
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
@@ -298,24 +350,48 @@ impl AppStore {
             .count()
     }
 
-    /// Save collected response atomically into `data/artifacts/<conv_id>.md`
-    /// and return `(artifact_path, sha256_hex, size_bytes)`.
-    pub fn write_artifact(&self, conv_id: &str, title: &str, url: &str, content: &str) -> Result<(PathBuf, String, usize)> {
+    pub fn has_queued_work(&self) -> bool {
+        self.inner.read().conversations.iter().any(|c| {
+            matches!(
+                c.state,
+                ConversationState::Queued | ConversationState::WaitingDeps
+            )
+        })
+    }
+
+    /// Save collected response atomically into `data/artifacts/<conv_id>.md` (turn 1)
+    /// or `data/artifacts/<conv_id>_t<turn>.md` (follow-up turns) and return
+    /// `(artifact_path, sha256_hex, size_bytes)` without overwriting prior turn outputs.
+    pub fn write_artifact_turn(
+        &self,
+        conv_id: &str,
+        turn_index: usize,
+        title: &str,
+        url: &str,
+        content: &str,
+    ) -> Result<(PathBuf, String, usize)> {
         let artifacts_dir = AppConfig::artifacts_dir(&self.inner.read().config.data_dir);
         fs::create_dir_all(&artifacts_dir)?;
         let safe_id: String = conv_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
+        let turn = turn_index.max(1);
         let file_name = if safe_id.is_empty() {
-            "artifact.md".to_string()
-        } else {
+            if turn == 1 {
+                "artifact.md".to_string()
+            } else {
+                format!("artifact_t{turn}.md")
+            }
+        } else if turn == 1 {
             format!("{safe_id}.md")
+        } else {
+            format!("{safe_id}_t{turn}.md")
         };
         let path = artifacts_dir.join(file_name);
         let tmp = artifacts_dir.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
         let full = format!(
-            "---\nconv_id: {conv_id}\ntitle: {}\ngemini_url: {url}\ncollected_at: {}\n---\n\n{content}\n",
+            "---\nconv_id: {conv_id}\nturn: {turn}\ntitle: {}\ngemini_url: {url}\ncollected_at: {}\n---\n\n{content}\n",
             title.replace('\n', " "),
             Utc::now().to_rfc3339()
         );
@@ -326,6 +402,12 @@ impl AppStore {
         fs::write(&tmp, bytes).with_context(|| format!("write temp artifact {:?}", tmp))?;
         fs::rename(&tmp, &path).with_context(|| format!("rename artifact {:?}", path))?;
         Ok((path, sha, bytes.len()))
+    }
+
+    /// Save collected response atomically into `data/artifacts/<conv_id>.md`
+    /// and return `(artifact_path, sha256_hex, size_bytes)`.
+    pub fn write_artifact(&self, conv_id: &str, title: &str, url: &str, content: &str) -> Result<(PathBuf, String, usize)> {
+        self.write_artifact_turn(conv_id, 1, title, url, content)
     }
 
     /// Validate that a set of subtask IDs are unique and `depends_on` edges form a DAG (no cycles).
@@ -549,11 +631,87 @@ impl AppStore {
             None
         };
 
+        // Only treat recent wall records (last 30 minutes) or live probe walls as active;
+        // older resolved/historical failures must not permanently pin fallback_recommended=true.
+        const ACTIVE_WALL_SECS: i64 = 30 * 60;
+        let now = Utc::now();
+        let is_recent = |dt: chrono::DateTime<Utc>| now.signed_duration_since(dt).num_seconds() <= ACTIVE_WALL_SECS;
+
+        let mut challenge_total = 0usize;
+        let mut login_total = 0usize;
+        let mut rate_total = 0usize;
+        let mut active_challenge_ids = Vec::new();
+        let mut active_login_ids = Vec::new();
+        let mut active_rate_ids = Vec::new();
+        for c in &g.conversations {
+            match c.state {
+                ConversationState::ChallengeRequired => {
+                    challenge_total += 1;
+                    if is_recent(c.updated_at) {
+                        active_challenge_ids.push(c.conv_id.clone());
+                    }
+                }
+                ConversationState::LoginRequired => {
+                    login_total += 1;
+                    if is_recent(c.updated_at) {
+                        active_login_ids.push(c.conv_id.clone());
+                    }
+                }
+                ConversationState::RateLimited => {
+                    rate_total += 1;
+                    if is_recent(c.updated_at) {
+                        active_rate_ids.push(c.conv_id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let active_challenge_count = active_challenge_ids.len();
+        let active_login_count = active_login_ids.len();
+        let active_rate_limited_count = active_rate_ids.len();
+        let historical_challenge_count = challenge_total.saturating_sub(active_challenge_count);
+        let historical_login_count = login_total.saturating_sub(active_login_count);
+        let historical_rate_limited_count = rate_total.saturating_sub(active_rate_limited_count);
+
+        let probe_challenge = g.last_probe.as_ref().is_some_and(|p| p.challenge_wall);
+        let probe_login = g.last_probe.as_ref().is_some_and(|p| p.login_wall);
+        let probe_rate = g.last_probe.as_ref().is_some_and(|p| p.rate_limited);
+        let fallback = if probe_challenge || !active_challenge_ids.is_empty() {
+            FallbackSignal {
+                fallback_recommended: true,
+                fallback_reason: Some("challenge_required".to_string()),
+                retryable: false,
+                affected_conv_ids: active_challenge_ids,
+            }
+        } else if probe_login || !active_login_ids.is_empty() {
+            FallbackSignal {
+                fallback_recommended: true,
+                fallback_reason: Some("login_required".to_string()),
+                retryable: false,
+                affected_conv_ids: active_login_ids,
+            }
+        } else if probe_rate || !active_rate_ids.is_empty() {
+            FallbackSignal {
+                fallback_recommended: true,
+                fallback_reason: Some("rate_limited".to_string()),
+                retryable: true,
+                affected_conv_ids: active_rate_ids,
+            }
+        } else {
+            FallbackSignal::default()
+        };
+        let webview2_fallback = g.driver_kind == "webview2";
+        let drive_available = g.drive_cli_installed && g.drive_cli_authenticated;
+        let effective_logged_in = g
+            .last_probe
+            .as_ref()
+            .map_or(g.logged_in, |p| g.logged_in && p.logged_in && !p.login_wall);
+
         HealthSummary {
             daemon_running: true,
             driver_kind: g.driver_kind.clone(),
             bridge_url: format!("http://{}:{}", g.config.bridge_host, bridge_port),
-            logged_in: g.logged_in,
+            logged_in: effective_logged_in,
             login_status_note: g.login_status_note.clone(),
             active_conv_id: g.active_conv_id.clone(),
             live_slots_used,
@@ -563,8 +721,25 @@ impl AppStore {
             deleted_conversations,
             failed_conversations,
             queued_conversations,
-            drive_available: g.drive_available,
+            challenge_required_conversations: challenge_total,
+            login_required_conversations: login_total,
+            rate_limited_conversations: rate_total,
+            active_challenge_count,
+            active_login_count,
+            active_rate_limited_count,
+            historical_challenge_count,
+            historical_login_count,
+            historical_rate_limited_count,
+            fallback,
+            drive_available,
+            drive_cli_installed: g.drive_cli_installed,
+            drive_cli_authenticated: g.drive_cli_authenticated,
+            drive_auth_note: g.drive_auth_note.clone(),
+            webview2_drive_fallback: webview2_fallback,
             drive_version: g.drive_version.clone(),
+            open_tabs: g.open_tabs,
+            visible_tabs: g.visible_tabs,
+            hidden_tabs: g.open_tabs.saturating_sub(g.visible_tabs),
             last_probe: g.last_probe.clone(),
             events_total,
             conversations_omitted: !include_conversations,
@@ -585,12 +760,18 @@ impl AppStore {
             failed_conversations,
             queued_conversations,
         ) = Self::conversation_counts(&g.conversations);
+        let webview2_fallback = g.driver_kind == "webview2";
+        let drive_available = g.drive_cli_installed && g.drive_cli_authenticated;
+        let effective_logged_in = g
+            .last_probe
+            .as_ref()
+            .map_or(g.logged_in, |p| g.logged_in && p.logged_in && !p.login_wall);
 
         DashboardSnapshot {
             daemon_running: true,
             driver_kind: g.driver_kind.clone(),
             bridge_url: format!("http://{}:{}", g.config.bridge_host, bridge_port),
-            logged_in: g.logged_in,
+            logged_in: effective_logged_in,
             login_status_note: g.login_status_note.clone(),
             active_conv_id: g.active_conv_id.clone(),
             live_slots_used,
@@ -600,8 +781,15 @@ impl AppStore {
             deleted_conversations,
             failed_conversations,
             queued_conversations,
-            drive_available: g.drive_available,
+            drive_available,
+            drive_cli_installed: g.drive_cli_installed,
+            drive_cli_authenticated: g.drive_cli_authenticated,
+            drive_auth_note: g.drive_auth_note.clone(),
+            webview2_drive_fallback: webview2_fallback,
             drive_version: g.drive_version.clone(),
+            open_tabs: g.open_tabs,
+            visible_tabs: g.visible_tabs,
+            hidden_tabs: g.open_tabs.saturating_sub(g.visible_tabs),
             last_probe: g.last_probe.clone(),
             conversations: g.conversations.clone(),
             events: g.events.iter().cloned().collect(),

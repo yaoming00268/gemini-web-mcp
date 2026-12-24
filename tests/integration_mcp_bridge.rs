@@ -238,6 +238,83 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     assert!(http_client.get("/api/health?full=maybe").unwrap_err().to_string().contains("HTTP 400"));
     assert!(http_client.get("/api/health?events_limit=abc").unwrap_err().to_string().contains("HTTP 400"));
     assert!(http_client.get("/api/conversations?include_details=wat").unwrap_err().to_string().contains("HTTP 400"));
+    assert!(http_client.get("/api/conversations?limit=0").unwrap_err().to_string().contains("HTTP 400"));
+    assert!(http_client.get("/api/conversations?limit=999").unwrap_err().to_string().contains("HTTP 400"));
+
+    // Health exposes structured fallback signal and wall counts.
+    assert_eq!(hdata["fallback"]["fallback_recommended"], false);
+    assert_eq!(hdata["challenge_required_conversations"], 0);
+    assert_eq!(hdata["login_required_conversations"], 0);
+    assert_eq!(hdata["rate_limited_conversations"], 0);
+
+    // Wait caps timeout_secs at MAX_SYNC_WAIT_SECS (55s) and attaches progress/fallback/next_action.
+    let wait_resp = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 318,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_wait_for_conversation",
+            "arguments": { "conv_id": conv_id, "timeout_secs": 180 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(wait_resp["result"]["isError"], false);
+    let w = &wait_resp["result"]["structuredContent"];
+    assert_eq!(w["wait_capped"], true);
+    assert_eq!(w["timeout_cap_secs"], 55);
+    assert!(w["waited_timeout_secs"].as_u64().unwrap() < 10);
+    assert!(w["waited_secs"].as_f64().is_some());
+    assert_eq!(w["completed"], true);
+    assert_eq!(w["timed_out"], false);
+    assert_eq!(w["next_action"], "done");
+    assert_eq!(w["progress"]["total"], 1);
+    assert_eq!(w["fallback"]["fallback_recommended"], false);
+    assert!(w["data"].get("turns").is_none(), "wait must return compact summary by default");
+    assert!(w["data"].get("latest_response").is_none(), "wait must omit latest_response by default");
+    assert!(w["data"].get("raw_prompt").is_none(), "wait must omit raw_prompt by default");
+
+    // Opt-in include_details=true on wait returns full ConversationRecord.
+    let wait_full = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3181,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_wait_for_conversation",
+            "arguments": { "conv_id": conv_id, "timeout_secs": 5, "include_details": true }
+        }
+    }))
+    .unwrap();
+    assert!(wait_full["result"]["structuredContent"]["data"].get("turns").is_some());
+
+    // Followup on an existing conversation with prior turns suppresses missing-attachment warnings.
+    let fu_resp = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3182,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_send_followup",
+            "arguments": { "conv_id": conv_id, "prompt": "继续重构 src/main.rs 并补充边界测试", "wait": true, "wait_timeout_secs": 10 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(fu_resp["result"]["isError"], false);
+    assert!(fu_resp["result"]["structuredContent"]["warnings"].as_array().unwrap().is_empty());
+    assert!(fu_resp["result"]["structuredContent"]["data"].get("turns").is_none());
+    assert!(fu_resp["result"]["structuredContent"]["data"].get("latest_response").is_none());
+
+    // Preview warns when code/refactor prompt lacks attachments.
+    let warn_prev = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 319,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_preview_humanize",
+            "arguments": { "prompt": "请重构 src/main.rs 并拆分模块" }
+        }
+    }))
+    .unwrap();
+    assert_eq!(warn_prev["result"]["isError"], false);
+    assert!(!warn_prev["result"]["structuredContent"]["warnings"].as_array().unwrap().is_empty());
 
     // Invalid state filter must return error instead of silently returning everything.
     let bad_state = rpc(json!({
@@ -304,6 +381,8 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     }))
     .unwrap();
     assert_eq!(del["result"]["structuredContent"]["data"]["state"], "deleted");
+    assert!(del["result"]["structuredContent"]["data"].get("turns").is_none());
+    assert!(del["result"]["structuredContent"]["data"].get("latest_response").is_none());
 
     drop(stdin);
     let status = child.wait().unwrap();
@@ -525,6 +604,71 @@ fn http_bridge_handles_100_continue_chunked_and_rejects_invalid_enums() {
         .unwrap_err()
         .to_string();
     assert!(delete_err.contains("HTTP 400") && delete_err.contains("expected boolean"), "got: {delete_err}");
+
+    srv.stop();
+    sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn wait_reports_actual_elapsed_and_list_paginates_default_20() {
+    let dir = std::env::temp_dir().join(format!("gwm-wait-page-{}", uuid::Uuid::new_v4().simple()));
+    let cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    let store = AppStore::new(cfg.clone(), "mock").unwrap();
+    let driver = Arc::new(MockBrowserDriver::default());
+    let sched = Scheduler::new(store.clone(), driver);
+    sched.start();
+    let token = "wait-page-token".to_string();
+    let srv = BridgeHttpServer::start(sched.clone(), "127.0.0.1", 0, token.clone()).unwrap();
+    let port = srv.port();
+    let client = BridgeClient {
+        host: "127.0.0.1".into(),
+        port,
+        token,
+    };
+
+    // Submit 25 tasks quickly (no wait) and verify default list limit is 20.
+    for i in 0..25 {
+        client
+            .post(
+                "/api/subtasks",
+                &json!({
+                    "title": format!("t{i}"),
+                    "prompt": format!("reply ok {i}"),
+                    "wait": false
+                }),
+            )
+            .unwrap();
+    }
+    let list_resp = client.get("/api/conversations").unwrap();
+    assert_eq!(list_resp["total"], 25);
+    assert_eq!(list_resp["returned"], 20);
+    assert_eq!(list_resp["limit"], 20);
+    assert_eq!(list_resp["truncated"], true);
+
+    // Wait on a fast mock conversation with timeout_secs=55 and confirm waited_timeout_secs is NOT echoed as 55.
+    let sub = client
+        .post(
+            "/api/subtasks",
+            &json!({
+                "title": "fast wait check",
+                "prompt": "quick hello",
+                "wait": true,
+                "wait_timeout_secs": 55
+            }),
+        )
+        .unwrap();
+    assert_eq!(sub["completed"], true);
+    assert_eq!(sub["timeout_cap_secs"], 55);
+    assert!(
+        sub["waited_timeout_secs"].as_u64().unwrap_or(99) < 10,
+        "expected actual elapsed seconds < 10, got: {sub}"
+    );
+    assert!(sub["waited_secs"].as_f64().is_some());
+
+    // Compact JSON state.json should contain zero pretty-print indentation newlines.
+    let state_raw = fs::read_to_string(AppConfig::state_path(&cfg.data_dir)).unwrap();
+    assert!(!state_raw.contains("\n  \""), "state.json should be compact JSON");
 
     srv.stop();
     sched.stop();

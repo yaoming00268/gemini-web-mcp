@@ -8,10 +8,11 @@
 
 ## 核心能力
 
-1. **网页端 Gemini 任务模式 & 类人类输入**
+1. **网页端 Gemini 任务模式、模型路由与快速粘贴输入**
+   - `typing.rs`：默认 `paste` 预设（贝塞尔光标微移 + `ClipboardEvent('paste')` 原子粘贴提交，约 1s）；同时保留 `natural` / `fast` / `careful` 拟人逐字输入（IME 分词、标点/思考停顿、代码围栏外可选误触退格）。
    - `humanizer.rs`：`none` / `light` / `natural` 三档提示词拟人改写（完整保留代码块、行内代码与 URL 等技术载荷）。
-   - `typing.rs`：对数偏态按键间隔、标点/句末/换行停顿、随机思考停顿、中文拼音 IME（`compositionstart`/`update`/`end`）分词提交、代码围栏外可选误触+退格纠错、提交前审视停顿、三次贝塞尔光标轨迹，以及针对 URL 的原子粘贴（`PasteText`，避免逐字输入拼错链接）。
-   - 双语自适应切换 `task`（输入框下方「对话 | 任务」切换，与左侧栏 `/agent` 入口严格区分）、`agent`、`deep_research`、`canvas`、`thinking`、`pro`、`flash`、`fast`、`default`，支持 `selectors` 自定义覆盖与 `probe` DOM 诊断。
+   - 支持显式 `model` 选择（`neon` 偏前端/UI/SVG，`helium` 偏后端/Rust/系统，`gemini_preview_humanize` / `gemini_list_modes` 提供 `recommended_model`），以及 `task`（「对话 | 任务」切换，区别于左侧栏 `/agent`）、`agent`、`deep_research`、`canvas`、`thinking`、`pro`、`flash`、`fast`、`default` 双语自适应切换。
+   - 输出收取严格走正常可见 DOM（自动还原代码围栏）与合法 Google Drive 导出。
 2. **多对话并行 DAG 调度 + 防崩溃及时回收删远端**
    - 支持 `depends_on` 依赖编排（含环检测与上游输出注入）及并发槽位上限（默认 `3`，范围 `1–8`，带错峰启动抖动）。
    - **成果先落盘并校验 SHA-256，再删远端对话**。
@@ -26,7 +27,8 @@
    - 支持随提示词发送本地文件（`--attach`）、图片（`--image`）、内置会话拉取的云盘文件（`--drive-file`）以及云盘链接（`--drive-link`）。注入优先走 `ClipboardEvent('paste')`，未出现预览时自动回退至 `DragEvent('drop')` 和 `<input type="file">`。
    - 支持从 Gemini 回复任意位置提取 Google Drive / Docs 链接（裸链接、无空格中文正文、Markdown 链接、`<a href>` 锚点、`google.com/url?q=` 重定向及开放 shadow DOM），自动跳过文件夹链接。
    - `drive.rs` 封装本地 `gdrive` CLI（只读优先，绝不调用 `empty-trash`），支持 `drive.proxy` 仅向子进程注入代理而不开启全局/TUN 代理；同时支持通过内置 WebView2 会话直接拉取/导出显式指定的 Drive/Docs 链接或 ID（`fetch_drive_via_webview`）。
-   - `gemini_health`（`GET /api/health`）与 `gemini_list_conversations`（`GET /api/conversations`）**默认返回精简摘要**，避免历史全文、遥测与事件流挤爆 Agent 上下文；按需可传 `include_conversations`、`events_limit`、`include_config`、`full=true` 或 `include_details=true` 展开。
+   - `gemini_health`（`GET /api/health`）、`gemini_list_conversations`（默认 `limit=20`）及 `submit` / `batch` / `wait` / `followup` / `collect` / `policy` / `delete` **默认返回精简摘要**；`wait` 单次封顶 **55s**，返回真实耗时 `waited_secs`、`timeout_cap_secs`、`next_action` 与 `fallback`。
+   - 性能与内存优化：后台/隐藏 WebView2 标签停止 GPU 渲染（`put_IsVisible(false)`）、窗口隐藏时暂停控制台 JSON 推送、`__drive__` 临时标签采集完成后自动关闭释放渲染进程内存、`state.json` 改用零深拷贝紧凑 JSON 且轮询期间仅在 URL/ID 变化时落盘、自适应轮询间隔降低长任务 CPU 占用、多轮追问按轮次写入 `<conv_id>_t<N>.md` 避免覆写、非 Docs 的 `/file/d/` 云盘文件走 WebView2 原生下载并拦截 Google 错误页。
 
 ## 安装方法
 

@@ -36,3 +36,8 @@ uuid = { version = "1.26.1", features = ["v4", "serde"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 tao = "0.37.1"
 wry = { version = "0.57.0", features = ["devtools"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

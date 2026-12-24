@@ -8,10 +8,11 @@
 
 ## 主な機能
 
-1. **Gemini Web タスクモード & 人間らしい入力**
-   - `humanizer.rs`: コードブロック・インラインコード・URL を保持したままプロンプトを自然化する `none` / `light` / `natural` の 3 段階モード。
-   - `typing.rs`: 対数偏りの打鍵間隔、句読点・文末・改行での休止、思考ポーズ、中国語 IME（`compositionstart`/`update`/`end`）チャンク入力、コードブロック外での任意の誤打鍵+バックスペース修正、送信前の確認ポーズ、3 次ベジェ曲線ポインター移動、URL 用の原子ペースト（`PasteText`）。
-   - `task`（入力欄下の「对话 | 任务」トグル。サイドバーの `/agent` とは独立）、`agent`、`deep_research`、`canvas`、`thinking`、`pro`、`flash`、`fast`、`default` のバイリンガル自動切替と、`selectors` カスタム上書き・`probe` DOM 診断。
+1. **Gemini Web タスクモード・モデル選択・高速ペースト入力**
+   - `typing.rs`: デフォルト `paste`（ベジェ移動 + `ClipboardEvent('paste')` 送信、約 1 秒）を採用しつつ、任意の `natural` / `fast` / `careful` 入力リズム（IME 分割・誤打鍵修正）も利用可能。
+   - `humanizer.rs`: コードブロック・インラインコード・URL を保持したままプロンプトを自然化する `none` / `light` / `natural` モード。
+   - `model` 指定（フロントエンド/UI/SVG 向けの `neon`、バックエンド/Rust/システム向けの `helium`）および `task`（「对话 | 任务」トグル、サイドバー `/agent` とは独立）・`agent`・`deep_research`・`canvas`・`thinking`・`pro`・`flash`・`fast`・`default` の自動切替に対応。
+   - 出力取得は通常の表示 DOM（コードフェンス復元）と正規の Google Drive エクスポートのみを使用します。
 2. **並列 DAG 実行 & クラッシュ防止のクリーンアップ**
    - `depends_on` 依存関係（循環検出・上流出力注入対応）と同時実行スロット制限（デフォルト `3`、範囲 `1–8`、起動ジッター付き）。
    - **削除前の永続保存**: 成果物をローカル保存し SHA-256 を検証してからリモート会話を削除します。
@@ -26,7 +27,8 @@
    - ローカルファイル（`--attach`）、画像（`--image`）、WebView2 経由で取得した Drive ファイル（`--drive-file`）、Drive リンク（`--drive-link`）に対応。まず `ClipboardEvent('paste')` を試し、未反映時は `DragEvent('drop')` → `<input type="file">` の順で自動フォールバックします。
    - Gemini の応答内の任意の位置にある Google Drive / Docs リンク（素の URL、空白なしの CJK 文中、Markdown リンク、`<a href>`、`google.com/url?q=` リダイレクト、open shadow DOM）を抽出し、エクスポート不可のフォルダリンクは自動スキップします。
    - `drive.rs` はローカルの `gdrive` CLI（読み取り専用優先、`empty-trash` 不使用）をラップし、グローバル/TUN プロキシなしで子プロセスにのみ `drive.proxy` を注入可能。明示的な Drive/Docs URL・ID は組み込み WebView2 セッションから直接エクスポート（`fetch_drive_via_webview`）することもできます。
-   - `gemini_health`（`GET /api/health`）と `gemini_list_conversations`（`GET /api/conversations`）はコンテキスト節約のため**デフォルトで要約のみ**返します。詳細は `include_conversations`、`events_limit`、`include_config`、`full=true`、`include_details=true` で明示取得できます。
+   - `gemini_health`、`gemini_list_conversations`（デフォルト `limit=20`）および主要更新系エンドポイントは**デフォルトで要約のみ**返却し、`wait` は最大 **55s** で実測 `waited_secs`・`timeout_cap_secs`・`next_action`・`fallback` を返します。
+   - 性能・メモリ最適化: 非表示 WebView2 タブの GPU 描画停止（`put_IsVisible(false)`）、非表示時のコンソール JSON 配信停止、`__drive__` タブの回収後自動クローズ、`state.json` のコンパクト JSON 化と変更時のみ保存、適応的ポーリング間隔、ターン別成果物（`<conv_id>_t<N>.md`）、非 Docs `/file/d/` の WebView2 ネイティブダウンロードとエラーページ検出に対応。
 
 ## インストール方法
 

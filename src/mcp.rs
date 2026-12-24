@@ -14,10 +14,11 @@ pub fn tool_definitions() -> Value {
     let mut tools = Vec::new();
     tools.push(json!({
         "name": "gemini_health",
-        "description": "Check Gemini Web MCP daemon status, embedded WebView2 login state, concurrency slot usage, conversation counts, latest DOM probe, and Google Drive availability. Returns a compact summary by default; pass include_conversations, events_limit, include_config, or full=true for expanded details.",
+        "description": "Check Gemini Web MCP daemon status, embedded WebView2 login state, concurrency slot usage, conversation counts, fallback signal (challenge/login/rate-limit), latest DOM probe, and Google Drive availability. Auto-starts the hidden background daemon by default when called via MCP (pass autostart=false for a passive check). Returns a compact summary by default; pass include_conversations, events_limit, include_config, or full=true for expanded details.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "autostart": { "type": "boolean", "default": true, "description": "Automatically launch the hidden background daemon if it is not running (ignored when --no-autostart is set)." },
                 "include_conversations": { "type": "boolean", "default": false, "description": "Include compact ConversationSummary entries." },
                 "events_limit": { "type": "integer", "minimum": 0, "maximum": 400, "default": 0, "description": "Include the most recent N event entries (0 omits events)." },
                 "include_config": { "type": "boolean", "default": false, "description": "Include runtime AppConfig in the response." },
@@ -39,7 +40,7 @@ pub fn tool_definitions() -> Value {
             "properties": {
                 "prompt": { "type": "string", "description": "Subtask prompt drafted by the agent." },
                 "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
-                "typing_preset": { "type": "string", "enum": ["natural", "careful", "brisk", "stealth"] },
+                "typing_preset": { "type": "string", "enum": ["paste", "natural", "careful", "brisk", "stealth"] },
                 "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
                 "subtask_id": { "type": "string" },
                 "drive_folder_id": { "type": "string" },
@@ -50,7 +51,7 @@ pub fn tool_definitions() -> Value {
     }));
     tools.push(json!({
         "name": "gemini_submit_subtask",
-        "description": "Dispatch one agent-authored subtask to a new parallel Gemini Web conversation using human-like typing cadence and task mode. Set keep_context=true if you plan to continue with follow-ups; otherwise leave false so the remote chat is promptly deleted after durable local harvest.",
+        "description": "Dispatch one agent-authored subtask to a new parallel Gemini Web conversation. Defaults to fast clipboard paste ('paste') with a short review pause (optional char-by-char presets: natural/careful/brisk/stealth). Prefer drive_output='force' or 'auto' for code/project deliverables so Task mode writes complete files to Google Drive and replies only with Drive links + a short summary. Always pass attachments for code/repo tasks. Returns a compact ConversationSummary by default (pass include_details=true for full record).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -59,13 +60,15 @@ pub fn tool_definitions() -> Value {
                 "parent_task_id": { "type": "string" },
                 "subtask_id": { "type": "string" },
                 "task_mode": { "type": "string", "description": "default | fast | flash | thinking | pro | task | agent | deep_research | canvas (task = composer 对话/任务 toggle, distinct from sidebar agent)" },
+                "model": { "type": "string", "description": "Optional Gemini Web model service selector: auto | neon (stronger frontend/UI/CSS/SVG) | helium (stronger backend/Rust/systems/algorithms) | hydrogen | carbon | pro | flash | thinking | or exact UI label." },
                 "keep_context": { "type": "boolean", "description": "Agent decides whether to keep remote chat context for follow-ups." },
                 "auto_delete_on_collect": { "type": "boolean" },
                 "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
-                "typing_preset": { "type": "string", "enum": ["natural", "careful", "brisk", "stealth"] },
+                "typing_preset": { "type": "string", "enum": ["paste", "natural", "careful", "brisk", "stealth"] },
                 "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
                 "drive_folder_id": { "type": "string" },
                 "expected_output_format": { "type": "string" },
+                "include_details": { "type": "boolean", "default": false },
                 "attachments": {
                     "type": "array",
                     "description": "Files, images, or Google Drive files to paste/attach into the Gemini Web composer.",
@@ -96,6 +99,7 @@ pub fn tool_definitions() -> Value {
                 "parent_task_id": { "type": "string" },
                 "wait_all": { "type": "boolean", "default": false },
                 "wait_timeout_secs": { "type": "integer", "minimum": 1 },
+                "include_details": { "type": "boolean", "default": false },
                 "subtasks": {
                     "type": "array",
                     "items": {
@@ -105,10 +109,11 @@ pub fn tool_definitions() -> Value {
                             "title": { "type": "string" },
                             "prompt": { "type": "string" },
                             "task_mode": { "type": "string" },
+                            "model": { "type": "string", "description": "auto | neon (frontend/UI) | helium (backend/systems) | pro | flash | thinking | custom label" },
                             "keep_context": { "type": "boolean" },
                             "auto_delete_on_collect": { "type": "boolean" },
                             "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
-                            "typing_preset": { "type": "string", "enum": ["natural", "careful", "brisk", "stealth"] },
+                            "typing_preset": { "type": "string", "enum": ["paste", "natural", "careful", "brisk", "stealth"] },
                             "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
                             "drive_folder_id": { "type": "string" },
                             "attachments": {
@@ -138,12 +143,14 @@ pub fn tool_definitions() -> Value {
     }));
     tools.push(json!({
         "name": "gemini_list_conversations",
-        "description": "List tracked Gemini Web conversations as compact summaries (live URLs, status, keep_context policy, deletion state, turn count, response size, Drive refs, and artifact paths). Pass include_details=true for full records.",
+        "description": "List tracked Gemini Web conversations (newest-updated first) as compact summaries (live URLs, status, keep_context policy, deletion state, turn count, response size, Drive refs, and artifact paths). Defaults to limit=20; pass limit/offset or include_details=true as needed.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "parent_task_id": { "type": "string" },
                 "state": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                "offset": { "type": "integer", "minimum": 0, "default": 0 },
                 "include_details": { "type": "boolean", "default": false, "description": "Return full ConversationRecord entries including prompts, turns, and typing telemetry." }
             }
         }
@@ -164,19 +171,20 @@ pub fn tool_definitions() -> Value {
     }));
     tools.push(json!({
         "name": "gemini_wait_for_conversation",
-        "description": "Wait until a conversation (conv_id) or an entire batch (parent_task_id) reaches a terminal state.",
+        "description": "Wait for a conversation (conv_id) or batch (parent_task_id) to reach a terminal state. Server caps each blocking wait at 55s to avoid MCP 180s client timeouts. IMPORTANT: When next_action='poll_wait' and fallback.fallback_recommended=false, keep polling instead of rewriting locally — waiting for Gemini Web saves far more output tokens than regenerating locally.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conv_id": { "type": "string" },
                 "parent_task_id": { "type": "string" },
-                "timeout_secs": { "type": "integer", "minimum": 1, "default": 180 }
+                "timeout_secs": { "type": "integer", "minimum": 1, "default": 55 },
+                "include_details": { "type": "boolean", "default": false }
             }
         }
     }));
     tools.push(json!({
         "name": "gemini_send_followup",
-        "description": "Continue working inside an existing kept Gemini Web conversation, reusing its context with human-like typing.",
+        "description": "Continue working inside an existing kept Gemini Web conversation, reusing its context. Returns a compact ConversationSummary by default (pass include_details=true for full record).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -186,6 +194,8 @@ pub fn tool_definitions() -> Value {
                 "keep_context": { "type": "boolean" },
                 "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
                 "drive_folder_id": { "type": "string" },
+                "model": { "type": "string", "description": "Optional model override for this follow-up (e.g. neon, helium)." },
+                "include_details": { "type": "boolean", "default": false },
                 "attachments": {
                     "type": "array",
                     "items": {
@@ -210,32 +220,37 @@ pub fn tool_definitions() -> Value {
         "description": "Force harvest/re-harvest the latest response from an open Gemini Web conversation into durable local artifact storage.",
         "inputSchema": {
             "type": "object",
-            "properties": { "conv_id": { "type": "string" } },
+            "properties": {
+                "conv_id": { "type": "string" },
+                "include_details": { "type": "boolean", "default": false }
+            },
             "required": ["conv_id"]
         }
     }));
     tools.push(json!({
         "name": "gemini_set_context_policy",
-        "description": "Explicitly decide whether to keep a conversation's context or allow remote deletion after collection.",
+        "description": "Explicitly decide whether to keep a conversation's context or allow remote deletion after collection. Returns a compact ConversationSummary by default.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conv_id": { "type": "string" },
                 "keep_context": { "type": "boolean" },
-                "auto_delete_on_collect": { "type": "boolean" }
+                "auto_delete_on_collect": { "type": "boolean" },
+                "include_details": { "type": "boolean", "default": false }
             },
             "required": ["conv_id", "keep_context"]
         }
     }));
     tools.push(json!({
         "name": "gemini_delete_conversation",
-        "description": "Delete a conversation on Gemini Web (backs up any un-saved output locally first unless force=true) and free its embedded browser tab slot.",
+        "description": "Delete a conversation on Gemini Web (backs up any un-saved output locally first unless force=true) and free its embedded browser tab slot. Returns a compact ConversationSummary by default.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conv_id": { "type": "string" },
                 "force": { "type": "boolean", "default": false },
-                "purge_local_record": { "type": "boolean", "default": false }
+                "purge_local_record": { "type": "boolean", "default": false },
+                "include_details": { "type": "boolean", "default": false }
             },
             "required": ["conv_id"]
         }
@@ -280,6 +295,7 @@ pub fn tool_definitions() -> Value {
                 "query": { "type": "string" },
                 "folder_id": { "type": "string" },
                 "export_format": { "type": "string", "description": "md | txt | html | csv | tsv | pdf | docx" },
+                "preview_chars": { "type": "integer", "minimum": 0, "maximum": 12000, "default": 1200 },
                 "conv_id": { "type": "string" }
             }
         }
@@ -342,7 +358,8 @@ pub fn run_stdio_server(cfg: AppConfig, allow_autostart: bool) -> Result<()> {
                         "serverInfo": {
                             "name": "gemini-web-mcp",
                             "version": env!("CARGO_PKG_VERSION")
-                        }
+                        },
+                        "instructions": "Token-saving delegation strategy: (1) Output tokens cost far more than input tokens, so proactively delegate substantial code, UI, refactoring, and doc subtasks to Gemini Web Task mode (task_mode='task', drive_output='force' or 'auto', with source attachments). (2) Pick the model intentionally: use model='neon' for frontend/UI/CSS/SVG/visual work and model='helium' for backend/Rust/systems/algorithms/architecture work. (3) Be patient and harvest outputs: when gemini_wait_for_conversation returns next_action='poll_wait' with fallback.fallback_recommended=false, keep polling instead of writing the deliverable locally. Only fall back locally on real errors or fallback_recommended=true. (4) Background worker WebViews do not render UI when hidden, so parallel workers stay lightweight."
                     }
                 })
             }
@@ -423,8 +440,19 @@ pub fn dispatch_tool_call(
                     { "key": "canvas", "label": "Canvas 画布" }
                 ],
                 "humanize_modes": ["none", "light", "natural"],
-                "typing_presets": ["natural", "careful", "brisk", "stealth"],
-                "drive_output_modes": ["off", "auto", "force"]
+                "typing_presets": ["paste", "natural", "careful", "brisk", "stealth"],
+                "drive_output_modes": ["off", "auto", "force"],
+                "model_options": [
+                    { "key": "auto", "label": "保持当前模型" },
+                    { "key": "neon", "label": "Neon / 氖（推荐：前端、UI、CSS、SVG、视觉设计）" },
+                    { "key": "helium", "label": "Helium / 氦（推荐：后端、Rust、系统、算法、并发架构）" },
+                    { "key": "hydrogen", "label": "Hydrogen / 氢" },
+                    { "key": "carbon", "label": "Carbon / 碳" },
+                    { "key": "pro", "label": "Pro" },
+                    { "key": "flash", "label": "Flash" },
+                    { "key": "thinking", "label": "Thinking" }
+                ],
+                "delegation_policy": "Proactively delegate substantial coding/UI/doc subtasks (with attachments + drive_output='force'/'auto'). Choose neon for frontend/UI and helium for backend/systems. Keep polling while next_action='poll_wait' and fallback_recommended=false instead of rewriting locally."
             }));
         }
         "gemini_preview_humanize" => {
@@ -465,10 +493,22 @@ pub fn dispatch_tool_call(
             let seed = fastrand::u64(..);
             let h = humanize_prompt(prompt, hmode, dmode, &cfg.drive, tag, fmt, folder, seed);
             let plan = build_typing_plan(&h.output, &preset.profile(), seed.wrapping_add(7));
+            let has_att = args
+                .get("attachments")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            let warnings: Vec<String> =
+                crate::humanizer::detect_missing_attachments_warning(prompt, has_att)
+                    .into_iter()
+                    .collect();
+            let (rec_model, rec_reason) = crate::models::recommend_model_for_prompt(prompt);
             return Ok(json!({
                 "humanized": h,
                 "typing_telemetry": plan.telemetry,
-                "step_count": plan.steps.len()
+                "step_count": plan.steps.len(),
+                "recommended_model": rec_model,
+                "recommended_model_reason": rec_reason,
+                "warnings": warnings
             }));
         }
         "gemini_drive_list" => {
@@ -517,10 +557,19 @@ pub fn dispatch_tool_call(
             let fmt = args.get("export_format").and_then(|v| v.as_str());
             let out_dir = ensure_artifact_subdir(&cfg.data_dir);
             let dref = collector.resolve_and_collect(file_ref, tag, folder, &out_dir, fmt)?;
-            let preview = DriveCollector::read_text_preview(&dref.local_path, 4000);
-            return Ok(json!({ "ok": true, "data": dref, "preview": preview }));
+            let preview_chars = args
+                .get("preview_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.min(12_000) as usize)
+                .unwrap_or(1_200);
+            let mut resp = json!({ "ok": true, "data": dref });
+            if preview_chars > 0 {
+                resp["preview"] = json!(DriveCollector::read_text_preview(&dref.local_path, preview_chars));
+            }
+            return Ok(resp);
         }
         "gemini_health" => {
+            let autostart = opt_bool_arg(args, "autostart")?.unwrap_or(true);
             let mut q = Vec::new();
             if opt_bool_arg(args, "full")? == Some(true) {
                 q.push("full=true".to_string());
@@ -548,12 +597,23 @@ pub fn dispatch_tool_call(
                     return Ok(v.get("data").cloned().unwrap_or(v));
                 }
             }
-            let (drive_ok, drive_ver) = DriveCollector::new(cfg.drive.clone()).probe_version();
+            if allow_autostart && autostart {
+                if let Ok(client) = connect_or_autostart(cfg, true) {
+                    if let Ok(v) = client.get(&path) {
+                        return Ok(v.get("data").cloned().unwrap_or(v));
+                    }
+                }
+            }
+            let drive_status = DriveCollector::new(cfg.drive.clone()).probe_status();
             return Ok(json!({
                 "daemon_running": false,
-                "message": "GUI daemon is not running yet. Launch `gemini-web-mcp gui` to sign in and view embedded Gemini Web tabs.",
-                "drive_available": drive_ok,
-                "drive_version": drive_ver,
+                "message": "GUI daemon is not running yet. Pass autostart=true (default in MCP) or launch `gemini-web-mcp daemon` / `gui`.",
+                "drive_available": drive_status.installed && drive_status.authenticated,
+                "drive_cli_installed": drive_status.installed,
+                "drive_cli_authenticated": drive_status.authenticated,
+                "drive_auth_note": drive_status.auth_note,
+                "webview2_drive_fallback": true,
+                "drive_version": drive_status.version,
                 "data_dir": cfg.data_dir
             }));
         }
@@ -574,6 +634,15 @@ pub fn dispatch_tool_call(
             }
             if let Some(d) = opt_bool_arg(args, "include_details")? {
                 q.push(format!("include_details={d}"));
+            }
+            if let Some(n) = opt_u64_arg(args, "limit")? {
+                if !(1..=200).contains(&n) {
+                    anyhow::bail!("invalid limit: {n} (expected 1..=200)");
+                }
+                q.push(format!("limit={n}"));
+            }
+            if let Some(o) = opt_u64_arg(args, "offset")? {
+                q.push(format!("offset={o}"));
             }
             let path = if q.is_empty() {
                 "/api/conversations".to_string()
@@ -602,17 +671,30 @@ pub fn dispatch_tool_call(
             if !include_full {
                 if let Some(data) = resp.get_mut("data").and_then(|v| v.as_object_mut()) {
                     if let Some(text) = data.get("latest_response").and_then(|v| v.as_str()) {
-                        let chars: Vec<char> = text.chars().collect();
-                        if chars.len() > limit || offset > 0 {
-                            let end = (offset + limit).min(chars.len());
-                            let slice: String = if offset < chars.len() {
-                                chars[offset..end].iter().collect()
+                        let total_chars = text.chars().count();
+                        if total_chars > limit || offset > 0 {
+                            let end = (offset + limit).min(total_chars);
+                            let slice: String = if offset < total_chars {
+                                let start_byte = text
+                                    .char_indices()
+                                    .nth(offset)
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(text.len());
+                                let end_byte = if end >= total_chars {
+                                    text.len()
+                                } else {
+                                    text.char_indices()
+                                        .nth(end)
+                                        .map(|(i, _)| i)
+                                        .unwrap_or(text.len())
+                                };
+                                text[start_byte..end_byte].to_string()
                             } else {
                                 String::new()
                             };
                             data.insert("latest_response".into(), Value::String(slice));
-                            data.insert("response_truncated".into(), Value::Bool(end < chars.len()));
-                            data.insert("total_response_chars".into(), json!(chars.len()));
+                            data.insert("response_truncated".into(), Value::Bool(end < total_chars));
+                            data.insert("total_response_chars".into(), json!(total_chars));
                             data.insert("offset".into(), json!(offset));
                             data.insert("returned_chars".into(), json!(end.saturating_sub(offset)));
                         }

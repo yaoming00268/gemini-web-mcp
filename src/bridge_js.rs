@@ -585,6 +585,85 @@ pub fn js_pick_open_menu_mode(mode: &TaskMode) -> String {
     )
 }
 
+/// Step 1 of Gemini Web model selection: check whether the composer model button already
+/// displays the requested model label; otherwise click it to open the dropdown menu.
+pub fn js_open_model_picker(overrides: &SelectorOverrides, model_raw: &str) -> String {
+    let ov = selector_arrays_js(overrides);
+    let candidates = json!(crate::models::model_candidate_labels(model_raw));
+    format!(
+        r#"(() => {{
+  {ov}
+  {COMMON_HELPERS}
+  const labels = {candidates};
+  if (labels.length === 0) {{
+    return JSON.stringify({{ applied: true, note: 'default/auto model active' }});
+  }}
+  const btn = findModeBtn();
+  if (!btn) {{
+    return JSON.stringify({{ applied: false, note: 'model picker button not found on page; kept current model' }});
+  }}
+  const curText = String(btn.el.innerText || btn.el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  const curLower = curText.toLowerCase();
+  for (const label of labels) {{
+    const l = String(label).toLowerCase();
+    if (curLower === l || curLower.includes(l)) {{
+      return JSON.stringify({{ applied: true, note: 'already on model: ' + curText }});
+    }}
+  }}
+  btn.el.click();
+  return JSON.stringify({{ applied: false, menu_opened: true, note: 'opened model picker from: ' + curText }});
+}})()"#
+    )
+}
+
+/// Step 2 of Gemini Web model selection: pick the matching option inside the opened menu,
+/// honestly reporting available options if none matches.
+pub fn js_pick_model_option(model_raw: &str) -> String {
+    let candidates = json!(crate::models::model_candidate_labels(model_raw));
+    format!(
+        r#"(() => {{
+  const labels = {candidates};
+  function isVisible(el) {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+  }}
+  const items = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"], [role="radio"], mat-option, [role="listbox"] button, .cdk-overlay-pane button, .cdk-overlay-pane [tabindex="0"]'))
+    .filter(isVisible);
+  const seen = [];
+  for (const el of items) {{
+    const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (txt && txt.length <= 64 && !seen.includes(txt)) seen.push(txt);
+  }}
+  // Pass 1: exact or word-level match
+  for (const label of labels) {{
+    const l = String(label).toLowerCase();
+    for (const el of items) {{
+      const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const tl = txt.toLowerCase();
+      if (tl === l || tl.startsWith(l + ' ') || tl.endsWith(' ' + l)) {{
+        el.click();
+        return JSON.stringify({{ applied: true, note: 'selected model: ' + txt }});
+      }}
+    }}
+  }}
+  // Pass 2: contained substring match
+  for (const label of labels) {{
+    const l = String(label).toLowerCase();
+    for (const el of items) {{
+      const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      if (txt.length <= 80 && txt.toLowerCase().includes(l)) {{
+        el.click();
+        return JSON.stringify({{ applied: true, note: 'selected model: ' + txt }});
+      }}
+    }}
+  }}
+  document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', code: 'Escape', bubbles: true }}));
+  return JSON.stringify({{ applied: false, note: 'model option not found; available=[' + seen.slice(0, 12).join(', ') + ']' }});
+}})()"#
+    )
+}
+
 /// Focus the composer input box and clear any stale draft.
 pub fn js_focus_input(overrides: &SelectorOverrides) -> String {
     let ov = selector_arrays_js(overrides);
@@ -893,7 +972,59 @@ pub fn js_poll_response(overrides: &SelectorOverrides) -> String {
   const stop = findStopBtn();
   const resps = findResponses();
   const lastNode = resps.nodes.length > 0 ? resps.nodes[resps.nodes.length - 1] : null;
-  const text = lastNode ? ((lastNode.innerText || '').trim() || (lastNode.textContent || '').trim()) : '';
+  // Standard visible rendered DOM serializer: restores markdown code fences from
+  // visible <code-block>/<pre><code> elements without touching raw APIs or page scripts.
+  const extractCodeFence = (cb) => {{
+    const pre = cb.tagName === 'PRE' ? cb : (cb.querySelector && cb.querySelector('pre'));
+    const codeEl = (pre && pre.querySelector && pre.querySelector('code'))
+      || (cb.querySelector && cb.querySelector('code'))
+      || pre;
+    if (!codeEl) return null;
+    let lang = '';
+    const langMatch = String(codeEl.className || '').match(/language-([a-zA-Z0-9_+#.-]+)/i);
+    if (langMatch) lang = langMatch[1].toLowerCase();
+    if (!lang && cb.querySelector) {{
+      const hdr = cb.querySelector('.code-block-decoration span, .code-block-decoration div, [class*="language" i]');
+      if (hdr) {{
+        const rawLang = String(hdr.textContent || '').trim().split(/\s+/)[0] || '';
+        if (/^[a-zA-Z0-9_+#.-]{{1,20}}$/.test(rawLang) && !/^(copy|download|复制|下载|代码)$/i.test(rawLang)) {{
+          lang = rawLang.toLowerCase();
+        }}
+      }}
+    }}
+    const code = String(codeEl.textContent || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+    return '\n```' + lang + '\n' + code + '\n```\n';
+  }};
+  const serializeVisible = (node) => {{
+    if (!node) return '';
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    const tag = node.tagName ? node.tagName.toUpperCase() : '';
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG') return '';
+    if (tag === 'BR') return '\n';
+    if (tag === 'CODE-BLOCK' || (node.matches && node.matches('.code-block')) || tag === 'PRE') {{
+      const fenced = extractCodeFence(node);
+      if (fenced !== null) return fenced;
+    }}
+    if (tag === 'CODE' && !(node.closest && node.closest('pre'))) {{
+      const inline = String(node.textContent || '').trim();
+      if (inline && !inline.includes('\n')) return '`' + inline + '`';
+      return inline;
+    }}
+    if (node.classList && node.classList.contains('code-block-decoration')) return '';
+    let out = '';
+    const isBlock = /^(P|DIV|LI|TR|H[1-6]|BLOCKQUOTE|SECTION|ARTICLE|TABLE)$/.test(tag);
+    for (const child of node.childNodes || []) out += serializeVisible(child);
+    if (isBlock && out && !out.endsWith('\n')) out += '\n';
+    if (tag === 'TD' || tag === 'TH') out += '\t';
+    return out;
+  }};
+  const hasCodeBlock = !!(lastNode && lastNode.querySelector && lastNode.querySelector('code-block, pre code, .code-block'));
+  const text = lastNode
+    ? (hasCodeBlock
+        ? serializeVisible(lastNode).replace(/\n{{3,}}/g, '\n\n').trim()
+        : ((lastNode.innerText || '').trim() || (lastNode.textContent || '').trim()))
+    : '';
   const driveLinks = [];
   const seenDrive = new Set();
   const trimTrail = (u) => String(u || '').replace(/[.,;:!?'"`*\)\]>}}。，；：！？”’）】」』、》]+$/g, '');
@@ -1067,7 +1198,7 @@ pub fn js_confirm_delete_dialog() -> String {
         .to_string()
 }
 
-/// Step 4: verify the remote conversation link disappeared from the sidebar.
+/// Step 4: verify the remote conversation link disappeared from the visible sidebar.
 pub fn js_verify_chat_deleted(remote_id: &str) -> String {
     let rid = js_str(remote_id);
     format!(
@@ -1076,10 +1207,17 @@ pub fn js_verify_chat_deleted(remote_id: &str) -> String {
   function escapeRegex(s) {{
     return String(s).replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&');
   }}
+  function isAttachedVisible(el) {{
+    if (!el || !el.isConnected) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }}
   const re = new RegExp('/(?:app|agent|tasks?)/' + escapeRegex(rid) + '(?:[/?#]|$)');
   const links = document.querySelectorAll('a[href*="/app/"], a[href*="/agent/"], a[href*="/task"]');
   for (const a of links) {{
-    if (re.test(a.getAttribute('href') || '')) {{
+    if (re.test(a.getAttribute('href') || '') && isAttachedVisible(a)) {{
       return JSON.stringify({{ deleted: false }});
     }}
   }}
@@ -1156,7 +1294,7 @@ pub fn js_poll_drive_fetch(req_id: &str) -> String {
     )
 }
 
-/// Fallback plain-text extraction from a same-origin Google Docs `/mobilebasic` or Sheets `/htmlview` page
+/// Fallback visible-DOM extraction from a same-origin Google Docs `/mobilebasic` or Sheets `/htmlview` page
 /// if `/export` hits a cross-origin redirect CORS restriction.
 pub fn js_read_gdoc_fallback() -> String {
     r#"(() => {
@@ -1166,7 +1304,51 @@ pub fn js_read_gdoc_fallback() -> String {
   }
   const title = String(document.title || '').replace(/\s*-\s*Google\s+(?:Docs|Sheets|Slides|Drive|文档|表格|幻灯片|云端硬盘).*$/i, '').trim();
   const root = document.querySelector('#contents, .doc-content, main, [role="main"]') || document.body;
-  const text = root ? String(root.innerText || root.textContent || '').trim() : '';
+  const hasPre = !!(root && root.querySelector && root.querySelector('pre, table'));
+  const serialize = (node) => {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return '';
+    if (tag === 'BR') return '\n';
+    if (tag === 'PRE') {
+      const code = String(node.textContent || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+      const trimmedCode = code.trim();
+      // Avoid double-wrapping when the Docs <pre> block already contains triple-backtick fences.
+      if (trimmedCode.startsWith('```') && trimmedCode.endsWith('```') && trimmedCode.length >= 6) {
+        return '\n' + code + '\n';
+      }
+      return '\n```\n' + code + '\n```\n';
+    }
+    if (tag === 'TABLE') {
+      const rows = Array.from(node.querySelectorAll('tr'));
+      if (!rows.length) return '';
+      let tbl = '';
+      rows.forEach((tr, idx) => {
+        const cells = Array.from(tr.querySelectorAll('td, th')).map(c =>
+          String(c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim()
+        );
+        if (!cells.length) return;
+        tbl += '| ' + cells.join(' | ') + ' |\n';
+        if (idx === 0) {
+          tbl += '| ' + cells.map(() => '---').join(' | ') + ' |\n';
+        }
+      });
+      return '\n' + tbl + '\n';
+    }
+    if (tag === 'TR') {
+      const cells = Array.from(node.querySelectorAll('td, th')).map(c => String(c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim());
+      return '| ' + cells.join(' | ') + ' |\n';
+    }
+    let out = '';
+    for (const c of node.childNodes || []) out += serialize(c);
+    if (/^(P|DIV|LI|H[1-6]|BLOCKQUOTE|TABLE)$/.test(tag) && out && !out.endsWith('\n')) out += '\n';
+    return out;
+  };
+  const text = root
+    ? (hasPre ? serialize(root) : String(root.innerText || root.textContent || '')).trim()
+    : '';
   if (!text) return JSON.stringify({ ok: false, error: 'document page appears empty or still loading' });
   return JSON.stringify({ ok: true, url, title, text });
 })()"#

@@ -182,6 +182,41 @@ pub fn build_typing_plan(text: &str, profile: &TypingProfile, seed: u64) -> Typi
         });
     }
 
+    // Fast clipboard-paste path: glide pointer -> atomic ClipboardEvent('paste') -> brief review pause -> submit.
+    if profile.preset == crate::config::TypingPreset::Paste {
+        if !normalized.is_empty() {
+            let paste_delay = rng.u64(180..=420);
+            total_ms += paste_delay;
+            delay_samples.push(paste_delay);
+            steps.push(TypingStep::PasteText {
+                text: normalized.clone(),
+                delay_ms: paste_delay,
+            });
+        }
+        let pre_submit = rand_range_u64(&mut rng, profile.pre_submit_pause_ms);
+        total_ms += pre_submit;
+        steps.push(TypingStep::PreSubmitPause {
+            delay_ms: pre_submit,
+        });
+        steps.push(TypingStep::Submit);
+        let key_events = usize::from(!normalized.is_empty());
+        return TypingPlan {
+            target_text: normalized.clone(),
+            steps,
+            telemetry: TypingTelemetry {
+                total_chars: normalized.chars().count(),
+                estimated_duration_ms: total_ms,
+                actual_duration_ms: 0,
+                key_events,
+                ime_chunks: 0,
+                pause_count: 1,
+                typo_corrections: 0,
+                delay_samples_ms: delay_samples,
+                pointer_path,
+            },
+        };
+    }
+
     let chars: Vec<char> = normalized.chars().collect();
     let mut i = 0usize;
     let mut ime_chunks = 0usize;

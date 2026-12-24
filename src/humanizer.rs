@@ -87,12 +87,22 @@ fn should_inject_drive(
                 "完整文档",
                 "架构文档",
                 "长文档",
-                "完整代码",
+                "详细报告",
                 "完整实现",
+                "完整代码",
+                "编写代码",
+                "生成代码",
+                "重构方案",
+                "重构设计",
+                "多文件",
                 "万字",
                 "大量输出",
                 "complete specification",
                 "full specification",
+                "full implementation",
+                "full code",
+                "multiple files",
+                "generate code",
                 "detailed report",
             ];
             if hints.iter().any(|h| lower.contains(h) || raw_prompt.contains(h)) {
@@ -382,14 +392,14 @@ pub fn humanize_prompt(
         let tag = format!("GWM-{artifact_tag}");
         let note = if is_zh {
             format!(
-                "\n\n如果这次输出内容比较长，方便的话请直接导出或保存到 Google 云端硬盘（{folder_hint}），标题里带上标记 {tag}，然后在回复里告诉我文件名、文档链接以及简短摘要，我这边再通过云端硬盘把完整结果收回来。"
+                "\n\n为了避免网页渲染变慢或单次输出长度受限，请直接把完整代码/文档/产物保存或导出到 Google 云端硬盘（{folder_hint}），标题里带上标记 {tag}（如有需要请充分利用任务模式的子代理完成全部细节，不要留占位符或省略 TODO）。不要把大段正文或完整代码直接贴在对话框里，回复里只需简短给出：文件名、Google 云端硬盘直链以及 3-5 行核心变更摘要，我这边再通过云端硬盘把完整结果收回来。"
             )
         } else {
             format!(
-                "\n\nIf the full output gets long, please export or save it to Google Drive ({folder_hint}) with `{tag}` in the title, and reply here with the file name, Drive link, and a short summary so I can pull the complete artifact from Drive."
+                "\n\nTo avoid web rendering lag and single-reply length limits, please save or export the complete code/document/deliverable directly to Google Drive ({folder_hint}) with `{tag}` in the title (use Task mode subagents as needed so everything is complete with no TODO placeholders). Do not paste the full body or large code blocks into chat; reply only with the file name(s), direct Google Drive link(s), and a 3-5 line summary so I can collect the full artifact from Drive."
             )
         };
-        changes.push(format!("injected Google Drive export hint ({tag})"));
+        changes.push(format!("injected Google Drive link-first delivery hint ({tag})"));
         (format!("{body}{note}"), Some(tag))
     } else {
         (body, None)
@@ -402,5 +412,65 @@ pub fn humanize_prompt(
         drive_injected,
         drive_artifact_tag: drive_tag,
         changes_applied: changes,
+    }
+}
+
+/// Emit a non-blocking advisory warning when a prompt appears to ask for code review,
+/// refactoring, or repository edits without attaching any local source files or Drive refs.
+pub fn detect_missing_attachments_warning(raw_prompt: &str, has_attachments: bool) -> Option<String> {
+    if has_attachments {
+        return None;
+    }
+    let lower = raw_prompt.to_ascii_lowercase();
+    let code_cues = [
+        "重构",
+        "审查代码",
+        "代码审查",
+        "源码",
+        "仓库",
+        "目标文件",
+        "refactor",
+        "codebase",
+        "repository",
+        "source file",
+        "review the code",
+        "audit the code",
+    ];
+    let has_cue = code_cues
+        .iter()
+        .any(|c| lower.contains(c) || raw_prompt.contains(c));
+    static RE_FILE_EXT: OnceLock<Regex> = OnceLock::new();
+    let re_ext = RE_FILE_EXT.get_or_init(|| {
+        Regex::new(r"(?i)\b[\w./\\-]+\.(?:rs|py|ts|tsx|js|jsx|go|java|kt|cs|cpp|c|h|toml|yaml|yml|md)\b")
+            .unwrap()
+    });
+    let has_file_ref = re_ext.is_match(raw_prompt);
+    // Avoid warning on pure greenfield generation prompts mentioning output filenames like README.md/Cargo.toml.
+    let pure_greenfield = !has_cue
+        && [
+            "新建",
+            "从零",
+            "撰写",
+            "生成",
+            "编写一份",
+            "write a ",
+            "generate a ",
+            "create a ",
+            "draft a ",
+        ]
+        .iter()
+        .any(|c| lower.contains(c) || raw_prompt.contains(c));
+    // Avoid warning if the prompt already embeds inline fenced code or a Drive/Docs URL.
+    let has_inline_payload = raw_prompt.contains("```")
+        || lower.contains("docs.google.com/")
+        || lower.contains("drive.google.com/");
+    if (has_cue || (has_file_ref && !pure_greenfield)) && !has_inline_payload {
+        if detect_chinese(raw_prompt) {
+            Some("提示词疑似引用了本地源码/仓库任务，但未附带 attachments 或云盘链接；网页端无法访问本地工作区，建议先通过 attachments（或 `cli pack` + `--attach`）附上目标文件再派发，以免白耗一轮反问。".into())
+        } else {
+            Some("Prompt appears to reference local code or a repository, but no attachments or Drive links were provided. Gemini Web cannot read your local workspace; attach the relevant files (or bundle with `cli pack` + `--attach`) to avoid a wasted round-trip.".into())
+        }
+    } else {
+        None
     }
 }

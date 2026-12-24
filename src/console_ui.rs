@@ -256,7 +256,8 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
                 <option value="natural">拟人: natural</option>
                 <option value="none">拟人: none</option>
               </select>
-              <select id="qTyping" style="width:150px">
+              <select id="qTyping" style="width:165px">
+                <option value="paste" selected>输入: paste (推荐)</option>
                 <option value="natural">键入: natural</option>
                 <option value="careful">键入: careful</option>
                 <option value="stealth">键入: stealth</option>
@@ -287,7 +288,7 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
           <div class="card-hdr"><div class="card-title">拟人化提示词 & 键入节奏矢量预览</div></div>
           <div class="grid-3">
             <label class="fld">拟人化改写<select id="hMode"><option value="light">light</option><option value="natural">natural</option><option value="none">none</option></select></label>
-            <label class="fld">键入节奏预设<select id="hPreset"><option value="natural">natural</option><option value="careful">careful</option><option value="stealth">stealth</option><option value="brisk">brisk</option></select></label>
+            <label class="fld">输入预设<select id="hPreset"><option value="paste" selected>paste (推荐)</option><option value="natural">natural</option><option value="careful">careful</option><option value="stealth">stealth</option><option value="brisk">brisk</option></select></label>
             <label class="fld">谷歌云提示<select id="hDrive"><option value="auto">auto</option><option value="force">force</option><option value="off">off</option></select></label>
           </div>
           <label class="fld">原始提示词<textarea id="hPrompt">### TASK
@@ -771,8 +772,19 @@ function render() {
   document.getElementById('activeUrlChip').textContent = currentActiveUrl();
 
   const db = document.getElementById('driveStatusBadge');
-  db.textContent = state.drive_available ? 'gdrive 可用' : 'gdrive 不可用';
-  db.className = 'badge ' + (state.drive_available ? 'ok' : 'warn');
+  if (state.drive_cli_authenticated) {
+    db.textContent = 'gdrive 已登录';
+    db.className = 'badge ok';
+  } else if (state.drive_cli_installed && state.webview2_drive_fallback) {
+    db.textContent = 'gdrive 未登录 (WebView2 兜底)';
+    db.className = 'badge warn';
+  } else if (state.webview2_drive_fallback) {
+    db.textContent = 'Drive: WebView2 兜底';
+    db.className = 'badge warn';
+  } else {
+    db.textContent = 'gdrive 不可用';
+    db.className = 'badge warn';
+  }
 
   const kpi = [
     [ringSvg(state.live_slots_used / Math.max(1, state.max_concurrency), '#38bdf8', `${state.live_slots_used}/${state.max_concurrency}`), `${state.live_slots_used}/${state.max_concurrency}`, `活跃并行槽位 · 排队 ${state.queued_conversations}`],

@@ -44,6 +44,14 @@ pub trait BrowserDriver: Send + Sync {
 
     fn switch_mode(&self, conv_id: &str, overrides: &SelectorOverrides, mode: &TaskMode) -> Result<ModeSwitchReport>;
 
+    /// Switch the Gemini Web model service via the composer model dropdown (e.g. `neon`, `helium`).
+    fn switch_model(&self, _conv_id: &str, _overrides: &SelectorOverrides, _model: &str) -> Result<ModeSwitchReport> {
+        Ok(ModeSwitchReport {
+            applied: false,
+            note: "model switching not supported by this driver".to_string(),
+        })
+    }
+
     fn focus_input(&self, conv_id: &str, overrides: &SelectorOverrides) -> Result<()>;
 
     fn run_typing_step(&self, conv_id: &str, overrides: &SelectorOverrides, step: &TypingStep) -> Result<()>;
@@ -285,6 +293,17 @@ impl BrowserDriver for MockBrowserDriver {
         Ok(ModeSwitchReport {
             applied: true,
             note: format!("mock switched to {}", mode.as_key()),
+        })
+    }
+
+    fn switch_model(&self, conv_id: &str, _overrides: &SelectorOverrides, model: &str) -> Result<ModeSwitchReport> {
+        let g = self.inner.lock();
+        if !g.tabs.contains_key(conv_id) {
+            anyhow::bail!("mock tab not found: {conv_id}");
+        }
+        Ok(ModeSwitchReport {
+            applied: true,
+            note: format!("mock switched model to {model}"),
         })
     }
 

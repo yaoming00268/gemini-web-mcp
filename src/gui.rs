@@ -6,8 +6,9 @@ use crate::bridge_js;
 use crate::config::{AppConfig, HumanizeMode, SelectorOverrides, TypingPreset};
 use crate::console_ui::CONSOLE_HTML;
 use crate::drive::{
-    build_webview_export_plan, decode_base64, encode_base64, ensure_artifact_subdir,
-    save_webview_download, DriveCollector, WebViewDriveDownload, MAX_ATTACHMENT_BYTES,
+    build_drive_file_download_plan, build_webview_export_plan, decode_base64, encode_base64,
+    ensure_artifact_subdir, is_bare_drive_id, is_google_error_page, save_webview_download,
+    DriveCollector, WebViewDriveDownload, WebViewDrivePlan, MAX_ATTACHMENT_BYTES,
 };
 use crate::driver::{BrowserDriver, ModeSwitchReport, PollResponse};
 use crate::humanizer::humanize_prompt;
@@ -20,6 +21,7 @@ use crossbeam_channel::{bounded, Sender};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -54,22 +56,31 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const HWND_TOP: *mut std::ffi::c_void = std::ptr::null_mut();
 const HWND_BOTTOM: *mut std::ffi::c_void = std::ptr::without_provenance_mut(1);
 
-/// Keep all live worker tabs logically visible (`put_IsVisible(TRUE)`) so Edge WebView2 never
-/// freezes Gemini Task mode's Angular render/submit pipeline in background tabs. Inactive tabs
-/// are ordered strictly behind the opaque `console_wv` (`HWND_BOTTOM`), while only the active
-/// tab sits above `console_wv` (`HWND_TOP`) inside `viewport_rect` when split/focus view is open.
+/// Control rendering visibility of embedded WebView2 worker tabs to cut GPU/CPU overhead.
+/// Background tabs keep JS timers and network active (`BackgroundThrottlingPolicy::Disabled`)
+/// while `put_IsVisible(false)` suspends visual presentation/compositing unless the user is
+/// actually viewing that tab in a visible console window (or `render_inactive_tabs` is true).
+#[allow(clippy::too_many_arguments)]
 fn sync_tabs_layer(
     console_wv: &WebView,
     tabs: &HashMap<String, WebView>,
     active_tab_id: Option<&str>,
+    window_visible: bool,
     viewport_visible: bool,
+    render_inactive_tabs: bool,
     viewport_rect: Rect,
+    store: &AppStore,
 ) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let mut visible_count = 0usize;
     for (id, wv) in tabs {
         let _ = wv.set_bounds(viewport_rect);
-        let _ = wv.set_visible(true);
-        let is_active = viewport_visible && active_tab_id == Some(id.as_str());
+        let is_active = window_visible && viewport_visible && active_tab_id == Some(id.as_str());
+        let should_render = is_active || render_inactive_tabs;
+        let _ = wv.set_visible(should_render);
+        if should_render {
+            visible_count += 1;
+        }
         if !is_active {
             let hwnd = wv.hwnd().0;
             unsafe {
@@ -77,16 +88,20 @@ fn sync_tabs_layer(
             }
         }
     }
-    let console_hwnd = console_wv.hwnd().0;
-    unsafe {
-        let _ = SetWindowPos(console_hwnd, HWND_TOP, 0, 0, 0, 0, flags);
-    }
-    if viewport_visible {
-        if let Some(aid) = active_tab_id {
-            if let Some(wv) = tabs.get(aid) {
-                let hwnd = wv.hwnd().0;
-                unsafe {
-                    let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+    store.set_tab_render_stats(tabs.len(), visible_count);
+    let _ = console_wv.set_visible(window_visible);
+    if window_visible {
+        let console_hwnd = console_wv.hwnd().0;
+        unsafe {
+            let _ = SetWindowPos(console_hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+        }
+        if viewport_visible {
+            if let Some(aid) = active_tab_id {
+                if let Some(wv) = tabs.get(aid) {
+                    let hwnd = wv.hwnd().0;
+                    unsafe {
+                        let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+                    }
                 }
             }
         }
@@ -117,14 +132,15 @@ fn build_embedded_tab(
     conv_id: &str,
     url: &str,
     bounds: Rect,
-    _visible: bool,
+    visible: bool,
     proxy: EventLoopProxy<GuiEvent>,
     store: AppStore,
+    drive_dl_slot: Option<Arc<parking_lot::Mutex<Option<PendingDriveDownload>>>>,
 ) -> std::result::Result<WebView, wry::Error> {
     let tab_id = conv_id.to_string();
-    WebViewBuilder::new_with_web_context(web_context)
+    let mut builder = WebViewBuilder::new_with_web_context(web_context)
         .with_bounds(bounds)
-        .with_visible(true)
+        .with_visible(visible)
         .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
         .with_additional_browser_args(
             "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling",
@@ -155,8 +171,74 @@ fn build_embedded_tab(
                 );
             }
             NewWindowResponse::Deny
-        })
-        .build_as_child(window)
+        });
+    if let Some(slot) = drive_dl_slot {
+        let slot_done = slot.clone();
+        builder = builder
+            .with_download_started_handler(move |dl_url, dest_path| {
+                    let _ = dl_url;
+                    let mut g = slot.lock();
+                if let Some(pending) = g.as_mut() {
+                    let orig_name = dest_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("drive_download.bin")
+                        .to_string();
+                    let target = pending.dest_dir.join(format!(
+                        ".gwm_dl_{}_{}",
+                        uuid::Uuid::new_v4().simple(),
+                        orig_name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+                    ));
+                    pending.original_name = Some(orig_name);
+                    *dest_path = target.clone();
+                    pending.saved_path = Some(target);
+                    true
+                } else {
+                    false
+                }
+            })
+            .with_download_completed_handler(move |dl_url, completed_path, success| {
+                let mut g = slot_done.lock();
+                if let Some(pending) = g.take() {
+                    let final_path = completed_path.or(pending.saved_path);
+                    let res = if success {
+                        match final_path {
+                            Some(p) => Ok((
+                                p,
+                                pending
+                                    .original_name
+                                    .unwrap_or_else(|| "drive_download.bin".to_string()),
+                                dl_url,
+                            )),
+                            None => Err(anyhow::anyhow!("WebView2 download finished without path")),
+                        }
+                    } else {
+                        Err(anyhow::anyhow!("WebView2 native download failed for {dl_url}"))
+                    };
+                    let _ = pending.reply.send(res);
+                }
+            });
+    }
+    builder.build_as_child(window)
+}
+
+struct PendingDriveDownload {
+    dest_dir: PathBuf,
+    original_name: Option<String>,
+    saved_path: Option<PathBuf>,
+    reply: Sender<Result<(PathBuf, String, String)>>,
+}
+
+struct TabCloseGuard<'a> {
+    driver: &'a WryDriverHandle,
+    tab_id: &'a str,
+}
+
+impl Drop for TabCloseGuard<'_> {
+    fn drop(&mut self) {
+        // Reclaim heavy Docs/Drive renderer process memory once collection finishes.
+        let _ = self.driver.close_tab(self.tab_id);
+    }
 }
 
 enum GuiEvent {
@@ -192,9 +274,325 @@ enum GuiEvent {
 #[derive(Clone)]
 struct WryDriverHandle {
     proxy: EventLoopProxy<GuiEvent>,
+    drive_dl_slot: Arc<parking_lot::Mutex<Option<PendingDriveDownload>>>,
+    drive_op_lock: Arc<parking_lot::Mutex<()>>,
+    data_dir: PathBuf,
 }
 
 impl WryDriverHandle {
+    fn try_delete_remote_once(&self, conv_id: &str, remote_id: &str, verify_polls: usize) -> Result<bool> {
+        // Check if already disappeared before attempting UI clicks.
+        if let Ok(chk) = self.eval_json(conv_id, bridge_js::js_verify_chat_deleted(remote_id)) {
+            if chk.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return Ok(true);
+            }
+        }
+        let mut last_err = String::new();
+        let mut opened = false;
+        for _ in 0..5 {
+            let v1 = self.eval_json(conv_id, bridge_js::js_open_delete_menu(remote_id))?;
+            if v1.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                opened = true;
+                break;
+            }
+            last_err = v1
+                .get("error")
+                .and_then(|x| x.as_str())
+                .unwrap_or("failed to open delete menu")
+                .to_string();
+            thread::sleep(Duration::from_millis(350));
+        }
+        if !opened {
+            anyhow::bail!("{last_err}");
+        }
+
+        let mut clicked = false;
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(250));
+            let v2 = self.eval_json(conv_id, bridge_js::js_click_delete_option())?;
+            if v2.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                clicked = true;
+                break;
+            }
+            last_err = v2
+                .get("error")
+                .and_then(|x| x.as_str())
+                .unwrap_or("failed to click delete option")
+                .to_string();
+        }
+        if !clicked {
+            anyhow::bail!("{last_err}");
+        }
+
+        let mut confirmed = false;
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(250));
+            let v3 = self.eval_json(conv_id, bridge_js::js_confirm_delete_dialog())?;
+            if v3.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                confirmed = true;
+                break;
+            }
+            last_err = v3
+                .get("error")
+                .and_then(|x| x.as_str())
+                .unwrap_or("failed to confirm delete dialog")
+                .to_string();
+        }
+        if !confirmed {
+            anyhow::bail!("{last_err}");
+        }
+
+        for _ in 0..verify_polls {
+            thread::sleep(Duration::from_millis(500));
+            let v4 = self.eval_json(conv_id, bridge_js::js_verify_chat_deleted(remote_id))?;
+            if v4.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn fetch_drive_with_plan(&self, tab_id: &str, plan: &WebViewDrivePlan) -> Result<WebViewDriveDownload> {
+        self.ensure_tab(tab_id, &plan.origin_page_url)?;
+        self.proxy
+            .send_event(GuiEvent::NavigateTab {
+                conv_id: tab_id.to_string(),
+                url: plan.origin_page_url.clone(),
+            })
+            .map_err(|_| anyhow::anyhow!("GUI event loop closed"))?;
+
+        // Wait briefly for the same-origin Google Docs/Drive page to load cookies & DOM.
+        let mut ready = false;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(450));
+            if let Ok(v) = self.eval_json(
+                tab_id,
+                "JSON.stringify({ url: String(location.href || ''), rs: document.readyState, title: String(document.title || '') })"
+                    .to_string(),
+            ) {
+                let u = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                let rs = v.get("rs").and_then(|x| x.as_str()).unwrap_or("");
+                let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                if u.contains("accounts.google.com") || u.contains("/ServiceLogin") {
+                    anyhow::bail!(
+                        "Google sign-in required in embedded browser to collect Drive artifact"
+                    );
+                }
+                let on_docs = u.contains("docs.google.com");
+                let on_drive = u.contains("drive.google.com");
+                if (on_docs || on_drive) && (rs == "interactive" || rs == "complete") {
+                    if rs == "complete" && is_google_error_page(title, "", "text/html") {
+                        anyhow::bail!("Google Drive/Docs returned error page: '{title}'");
+                    }
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        if !ready {
+            anyhow::bail!("timed out loading Google Drive/Docs page inside embedded browser");
+        }
+
+        // Kick off same-origin fetch() and poll for base64 payload.
+        let req_id = uuid::Uuid::new_v4().simple().to_string();
+        let start = self.eval_json(tab_id, bridge_js::js_start_drive_fetch(&req_id, &plan.export_url))?;
+        if !start.get("started").and_then(|x| x.as_bool()).unwrap_or(false) {
+            anyhow::bail!("failed to start WebView2 Drive fetch");
+        }
+
+        let mut fetch_err = None;
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(350));
+            let res = self.eval_json(tab_id, bridge_js::js_poll_drive_fetch(&req_id))?;
+            match res.get("status").and_then(|x| x.as_str()).unwrap_or("") {
+                "pending" => continue,
+                "done" => {
+                    let b64 = res.get("base64").and_then(|x| x.as_str()).unwrap_or("");
+                    let ct = res
+                        .get("content_type")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = res
+                        .get("title")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let final_url = res
+                        .get("final_url")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(&plan.export_url)
+                        .to_string();
+                    let bytes = decode_base64(b64)?;
+                    if bytes.is_empty() {
+                        fetch_err = Some(anyhow::anyhow!("empty response body from Google export"));
+                        break;
+                    }
+                    let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+                    if plan.ext != "html" && is_google_error_page(&title, &sample, &ct) {
+                        fetch_err = Some(anyhow::anyhow!(
+                            "Google Drive/Docs returned error or sign-in page instead of file content (title='{title}')"
+                        ));
+                        break;
+                    }
+                    return Ok(WebViewDriveDownload {
+                        file_id: plan.file_id.clone(),
+                        title,
+                        mime_type: if ct.is_empty() {
+                            plan.mime_type.clone()
+                        } else {
+                            ct
+                        },
+                        web_url: final_url,
+                        export_format: plan.export_format.clone(),
+                        ext: plan.ext.clone(),
+                        bytes,
+                    });
+                }
+                "error" => {
+                    let e = res
+                        .get("error")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("unknown fetch error");
+                    fetch_err = Some(anyhow::anyhow!("{e}"));
+                    break;
+                }
+                _ => {
+                    fetch_err = Some(anyhow::anyhow!("unexpected WebView2 Drive fetch payload"));
+                    break;
+                }
+            }
+        }
+
+        // Fallback 1: for Google Docs/Sheets/Slides, read rendered text from /mobilebasic or /htmlview.
+        if plan.fallback_page_url.is_some() {
+            if let Ok(fb) = self.eval_json(tab_id, bridge_js::js_read_gdoc_fallback()) {
+                if fb.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    let text = fb.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let title = fb.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if is_google_error_page(&title, &text, "text/html") {
+                        return Err(anyhow::anyhow!(
+                            "Google Docs fallback page reported error/not-found (title='{title}')"
+                        ));
+                    }
+                    if !text.trim().is_empty() {
+                        let fb_url = fb
+                            .get("url")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(&plan.origin_page_url)
+                            .to_string();
+                        let want_md = plan.ext == "md";
+                        let cleaned = crate::drive::sanitize_google_docs_text(&text, want_md);
+                        let (out_ext, out_mime) = if want_md {
+                            ("md", "text/markdown; charset=utf-8")
+                        } else {
+                            ("txt", "text/plain; charset=utf-8")
+                        };
+                        return Ok(WebViewDriveDownload {
+                            file_id: plan.file_id.clone(),
+                            title,
+                            mime_type: out_mime.to_string(),
+                            web_url: fb_url,
+                            export_format: Some(out_ext.to_string()),
+                            ext: out_ext.to_string(),
+                            bytes: cleaned.into_bytes(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Fallback 2: for non-Docs Drive files, trigger native WebView2 download (zero CORS issue).
+        if plan.fallback_page_url.is_none() {
+            return self.download_drive_via_native_webview(tab_id, plan);
+        }
+
+        Err(fetch_err.unwrap_or_else(|| anyhow::anyhow!("timed out waiting for WebView2 Drive export")))
+    }
+
+    fn download_drive_via_native_webview(
+        &self,
+        tab_id: &str,
+        plan: &WebViewDrivePlan,
+    ) -> Result<WebViewDriveDownload> {
+        let dest_dir = ensure_artifact_subdir(&self.data_dir);
+        std::fs::create_dir_all(&dest_dir)?;
+        let (tx, rx) = bounded(1);
+        {
+            let mut g = self.drive_dl_slot.lock();
+            *g = Some(PendingDriveDownload {
+                dest_dir,
+                original_name: None,
+                saved_path: None,
+                reply: tx,
+            });
+        }
+        self.proxy
+            .send_event(GuiEvent::NavigateTab {
+                conv_id: tab_id.to_string(),
+                url: plan.export_url.clone(),
+            })
+            .map_err(|_| {
+                let _ = self.drive_dl_slot.lock().take();
+                anyhow::anyhow!("GUI event loop closed")
+            })?;
+
+        let recv = rx.recv_timeout(Duration::from_secs(45));
+        let (saved_path, orig_name, final_url) = match recv {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                let _ = self.drive_dl_slot.lock().take();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = self.drive_dl_slot.lock().take();
+                // Surface any rendered error page on the tab if download never started.
+                if let Ok(v) = self.eval_json(
+                    tab_id,
+                    "JSON.stringify({ title: String(document.title || ''), text: String(document.body ? document.body.innerText || '' : '').slice(0, 1024) })".to_string(),
+                ) {
+                    let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    if is_google_error_page(title, text, "text/html") {
+                        anyhow::bail!("Google Drive download rejected or not found (title='{title}')");
+                    }
+                }
+                anyhow::bail!("timed out waiting for native WebView2 Drive download");
+            }
+        };
+
+        let bytes = std::fs::read(&saved_path)
+            .with_context(|| format!("read downloaded Drive file {:?}", saved_path))?;
+        let _ = std::fs::remove_file(&saved_path);
+        if bytes.is_empty() {
+            anyhow::bail!("native WebView2 Drive download produced empty file");
+        }
+        let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+        let ext = std::path::Path::new(&orig_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| plan.ext.clone());
+        let mime = crate::drive::infer_mime_type(&orig_name).to_string();
+        if ext != "html" && ext != "htm" && is_google_error_page(&orig_name, &sample, &mime) {
+            anyhow::bail!("Google Drive returned an error/sign-in page instead of '{orig_name}'");
+        }
+        let title_stem = std::path::Path::new(&orig_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&orig_name)
+            .to_string();
+        Ok(WebViewDriveDownload {
+            file_id: plan.file_id.clone(),
+            title: title_stem,
+            mime_type: mime,
+            web_url: final_url,
+            export_format: None,
+            ext,
+            bytes,
+        })
+    }
     fn eval_json(&self, conv_id: &str, script: String) -> Result<Value> {
         let (tx, rx) = bounded(1);
         self.proxy
@@ -372,6 +770,37 @@ impl BrowserDriver for WryDriverHandle {
         })
     }
 
+    fn switch_model(
+        &self,
+        conv_id: &str,
+        overrides: &SelectorOverrides,
+        model: &str,
+    ) -> Result<ModeSwitchReport> {
+        let v = self.eval_json(conv_id, bridge_js::js_open_model_picker(overrides, model))?;
+        if v.get("menu_opened").and_then(|x| x.as_bool()).unwrap_or(false) {
+            thread::sleep(Duration::from_millis(380));
+            let v2 = self.eval_json(conv_id, bridge_js::js_pick_model_option(model))?;
+            let applied = v2.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
+            let note = v2
+                .get("note")
+                .and_then(|x| x.as_str())
+                .unwrap_or("model picker completed")
+                .to_string();
+            if applied {
+                thread::sleep(Duration::from_millis(450));
+            }
+            return Ok(ModeSwitchReport { applied, note });
+        }
+        Ok(ModeSwitchReport {
+            applied: v.get("applied").and_then(|x| x.as_bool()).unwrap_or(false),
+            note: v
+                .get("note")
+                .and_then(|x| x.as_str())
+                .unwrap_or("model check completed")
+                .to_string(),
+        })
+    }
+
     fn focus_input(&self, conv_id: &str, overrides: &SelectorOverrides) -> Result<()> {
         let v = self.eval_json(conv_id, bridge_js::js_focus_input(overrides))?;
         if !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -444,66 +873,21 @@ impl BrowserDriver for WryDriverHandle {
     }
 
     fn delete_remote_chat(&self, conv_id: &str, remote_id: &str) -> Result<()> {
-        let mut last_err = String::new();
-        let mut opened = false;
-        for _ in 0..5 {
-            let v1 = self.eval_json(conv_id, bridge_js::js_open_delete_menu(remote_id))?;
-            if v1.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
-                opened = true;
-                break;
+        // First attempt with generous sidebar settle wait (7s), then one full retry
+        // to handle transient Angular sidebar re-render races.
+        match self.try_delete_remote_once(conv_id, remote_id, 14) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                thread::sleep(Duration::from_millis(800));
+                if self.try_delete_remote_once(conv_id, remote_id, 10)? {
+                    return Ok(());
+                }
             }
-            last_err = v1
-                .get("error")
-                .and_then(|x| x.as_str())
-                .unwrap_or("failed to open delete menu")
-                .to_string();
-            thread::sleep(Duration::from_millis(350));
-        }
-        if !opened {
-            anyhow::bail!("{last_err}");
-        }
-
-        let mut clicked = false;
-        for _ in 0..5 {
-            thread::sleep(Duration::from_millis(250));
-            let v2 = self.eval_json(conv_id, bridge_js::js_click_delete_option())?;
-            if v2.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
-                clicked = true;
-                break;
-            }
-            last_err = v2
-                .get("error")
-                .and_then(|x| x.as_str())
-                .unwrap_or("failed to click delete option")
-                .to_string();
-        }
-        if !clicked {
-            anyhow::bail!("{last_err}");
-        }
-
-        let mut confirmed = false;
-        for _ in 0..5 {
-            thread::sleep(Duration::from_millis(250));
-            let v3 = self.eval_json(conv_id, bridge_js::js_confirm_delete_dialog())?;
-            if v3.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
-                confirmed = true;
-                break;
-            }
-            last_err = v3
-                .get("error")
-                .and_then(|x| x.as_str())
-                .unwrap_or("failed to confirm delete dialog")
-                .to_string();
-        }
-        if !confirmed {
-            anyhow::bail!("{last_err}");
-        }
-
-        for _ in 0..10 {
-            thread::sleep(Duration::from_millis(500));
-            let v4 = self.eval_json(conv_id, bridge_js::js_verify_chat_deleted(remote_id))?;
-            if v4.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) {
-                return Ok(());
+            Err(_) => {
+                thread::sleep(Duration::from_millis(800));
+                if self.try_delete_remote_once(conv_id, remote_id, 12)? {
+                    return Ok(());
+                }
             }
         }
         anyhow::bail!("remote chat {remote_id} still visible in sidebar after delete confirm");
@@ -514,139 +898,27 @@ impl BrowserDriver for WryDriverHandle {
         url_or_id: &str,
         export_format: Option<&str>,
     ) -> Result<WebViewDriveDownload> {
-        let plan = build_webview_export_plan(url_or_id, export_format)?;
+        let _op_guard = self.drive_op_lock.lock();
         let tab_id = "__drive__";
-        self.ensure_tab(tab_id, &plan.origin_page_url)?;
-        self.proxy
-            .send_event(GuiEvent::NavigateTab {
-                conv_id: tab_id.to_string(),
-                url: plan.origin_page_url.clone(),
-            })
-            .map_err(|_| anyhow::anyhow!("GUI event loop closed"))?;
-
-        // Wait briefly for the same-origin Google Docs/Drive page to load cookies & DOM.
-        let mut ready = false;
-        for _ in 0..20 {
-            thread::sleep(Duration::from_millis(450));
-            if let Ok(v) = self.eval_json(
-                tab_id,
-                "JSON.stringify({ url: String(location.href || ''), rs: document.readyState })"
-                    .to_string(),
-            ) {
-                let u = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
-                let rs = v.get("rs").and_then(|x| x.as_str()).unwrap_or("");
-                if u.contains("accounts.google.com") || u.contains("/ServiceLogin") {
-                    anyhow::bail!(
-                        "Google sign-in required in embedded browser to collect Drive artifact"
-                    );
-                }
-                let on_docs = u.contains("docs.google.com");
-                let on_drive = u.contains("drive.google.com");
-                if (on_docs || on_drive) && (rs == "interactive" || rs == "complete") {
-                    ready = true;
-                    break;
-                }
+        // Reclaim heavy Docs/Drive renderer process memory on exit.
+        let _close_guard = TabCloseGuard {
+            driver: self,
+            tab_id,
+        };
+        let plan = build_webview_export_plan(url_or_id, export_format)?;
+        match self.fetch_drive_with_plan(tab_id, &plan) {
+            Ok(dl) => Ok(dl),
+            Err(docs_err) if is_bare_drive_id(url_or_id) && plan.fallback_page_url.is_some() => {
+                // Bare IDs might be regular Drive files (.rs/.pdf/.zip) rather than Google Docs.
+                let file_plan = build_drive_file_download_plan(&plan.file_id);
+                self.fetch_drive_with_plan(tab_id, &file_plan).map_err(|file_err| {
+                    anyhow::anyhow!(
+                        "Drive collect failed as Google Doc ({docs_err}) and as Drive file ({file_err})"
+                    )
+                })
             }
+            Err(e) => Err(e),
         }
-        if !ready {
-            anyhow::bail!("timed out loading Google Drive/Docs page inside embedded browser");
-        }
-
-        // Kick off same-origin fetch() and poll for base64 payload.
-        let req_id = uuid::Uuid::new_v4().simple().to_string();
-        let start = self.eval_json(tab_id, bridge_js::js_start_drive_fetch(&req_id, &plan.export_url))?;
-        if !start.get("started").and_then(|x| x.as_bool()).unwrap_or(false) {
-            anyhow::bail!("failed to start WebView2 Drive fetch");
-        }
-
-        let mut fetch_err = None;
-        for _ in 0..60 {
-            thread::sleep(Duration::from_millis(350));
-            let res = self.eval_json(tab_id, bridge_js::js_poll_drive_fetch(&req_id))?;
-            match res.get("status").and_then(|x| x.as_str()).unwrap_or("") {
-                "pending" => continue,
-                "done" => {
-                    let b64 = res.get("base64").and_then(|x| x.as_str()).unwrap_or("");
-                    let ct = res
-                        .get("content_type")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let title = res
-                        .get("title")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let final_url = res
-                        .get("final_url")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(&plan.export_url)
-                        .to_string();
-                    let bytes = decode_base64(b64)?;
-                    if bytes.is_empty() {
-                        fetch_err = Some(anyhow::anyhow!("empty response body from Google export"));
-                        break;
-                    }
-                    // Reject accidental HTML login wall returned with HTTP 200 on binary/text export.
-                    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
-                    if (plan.ext != "html")
-                        && ct.contains("text/html")
-                        && (head.contains("accounts.google.com") || head.contains("servicelogin"))
-                    {
-                        anyhow::bail!("Google sign-in page returned while exporting Drive file");
-                    }
-                    return Ok(WebViewDriveDownload {
-                        file_id: plan.file_id,
-                        title,
-                        mime_type: if ct.is_empty() { plan.mime_type } else { ct },
-                        web_url: final_url,
-                        export_format: plan.export_format,
-                        ext: plan.ext,
-                        bytes,
-                    });
-                }
-                "error" => {
-                    let e = res
-                        .get("error")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("unknown fetch error");
-                    fetch_err = Some(anyhow::anyhow!("{e}"));
-                    break;
-                }
-                _ => {
-                    fetch_err = Some(anyhow::anyhow!("unexpected WebView2 Drive fetch payload"));
-                    break;
-                }
-            }
-        }
-
-        // Fallback: read rendered text directly from Docs /mobilebasic or Sheets /htmlview page if CORS blocked /export.
-        if plan.fallback_page_url.is_some() {
-            if let Ok(fb) = self.eval_json(tab_id, bridge_js::js_read_gdoc_fallback()) {
-                if fb.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
-                    let text = fb.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    if !text.trim().is_empty() {
-                        let title = fb.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        let fb_url = fb
-                            .get("url")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or(&plan.origin_page_url)
-                            .to_string();
-                        return Ok(WebViewDriveDownload {
-                            file_id: plan.file_id,
-                            title,
-                            mime_type: "text/plain; charset=utf-8".to_string(),
-                            web_url: fb_url,
-                            export_format: Some("txt".to_string()),
-                            ext: "txt".to_string(),
-                            bytes: text.into_bytes(),
-                        });
-                    }
-                }
-            }
-        }
-
-        Err(fetch_err.unwrap_or_else(|| anyhow::anyhow!("timed out waiting for WebView2 Drive export")))
     }
 
     fn set_window_visible(&self, visible: bool) -> Result<()> {
@@ -813,14 +1085,25 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
     }
 
     let store = AppStore::new(cfg.clone(), "webview2")?;
-    let (drive_ok, drive_ver) = DriveCollector::new(cfg.drive.clone()).probe_version();
-    store.set_drive_status(drive_ok, drive_ver);
+    {
+        let st = store.clone();
+        let dcfg = cfg.drive.clone();
+        thread::spawn(move || {
+            let status = DriveCollector::new(dcfg).probe_status();
+            st.set_drive_probe_status(status);
+        });
+    }
 
     let event_loop = EventLoopBuilder::<GuiEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    let drive_dl_slot = Arc::new(parking_lot::Mutex::new(None));
+    let drive_op_lock = Arc::new(parking_lot::Mutex::new(()));
     let driver: Arc<dyn BrowserDriver> = Arc::new(WryDriverHandle {
         proxy: proxy.clone(),
+        drive_dl_slot: drive_dl_slot.clone(),
+        drive_op_lock,
+        data_dir: cfg.data_dir.clone(),
     });
     let scheduler = Scheduler::new(store.clone(), driver);
     scheduler.start();
@@ -901,21 +1184,31 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
         .build_as_child(&window)
         .context("build vector console WebView")?;
 
+    let window_visible = Arc::new(AtomicBool::new(!start_hidden));
     if start_hidden {
+        let _ = console_wv.set_visible(false);
         window.set_visible(false);
     }
 
-    // Reactive snapshot push thread so console stays live even while background workers progress.
+    // Reactive snapshot push thread; skips JSON serialization & IPC when window is hidden
+    // (and `pause_console_ui_when_hidden` is true) to eliminate unnecessary UI overhead.
     let ui_watch_stop = Arc::new(AtomicBool::new(false));
     {
         let stop_flag = ui_watch_stop.clone();
         let watch_store = store.clone();
         let watch_proxy = proxy.clone();
+        let win_vis = window_visible.clone();
         thread::Builder::new()
             .name("gwm-ui-watch".into())
             .spawn(move || {
                 let mut last_rev = 0u64;
                 while !stop_flag.load(Ordering::SeqCst) {
+                    let hidden = !win_vis.load(Ordering::Relaxed);
+                    let pause = watch_store.config().pause_console_ui_when_hidden;
+                    if hidden && pause {
+                        thread::sleep(Duration::from_millis(750));
+                        continue;
+                    }
                     let rev = watch_store.revision();
                     if rev != last_rev {
                         last_rev = rev;
@@ -923,7 +1216,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                             break;
                         }
                     }
-                    thread::sleep(Duration::from_millis(250));
+                    thread::sleep(Duration::from_millis(300));
                 }
             })
             .ok();
@@ -975,13 +1268,25 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                 }
                 WindowEvent::CloseRequested => {
                     // Closing the optional GUI hides it back to the background so active MCP agents keep running.
-                    // Use `cli shutdown` or Settings -> "退出后台服务" to stop the daemon cleanly.
+                    // Stop painting console & worker WebViews while hidden to reduce CPU/GPU usage.
+                    window_visible.store(false, Ordering::Relaxed);
+                    let _ = console_wv.set_visible(false);
                     window.set_visible(false);
+                    sync_tabs_layer(
+                        &console_wv,
+                        &tabs,
+                        active_tab_id.as_deref(),
+                        false,
+                        viewport_visible,
+                        store.config().render_inactive_tabs,
+                        viewport_rect,
+                        &store,
+                    );
                     store.log(
                         "info",
                         "gui",
                         None,
-                        "Console GUI hidden to background; daemon remains active for MCP/CLI agents",
+                        "Console GUI hidden to background; UI rendering paused while daemon remains active",
                     );
                 }
                 _ => {}
@@ -992,15 +1297,22 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                         let _ = reply.send(Ok(()));
                         return;
                     }
+                    let render_inactive = store.config().render_inactive_tabs;
+                    let dl_slot_for_tab = if conv_id == "__drive__" {
+                        Some(drive_dl_slot.clone())
+                    } else {
+                        None
+                    };
                     let res = build_embedded_tab(
                         &mut web_context,
                         &window,
                         &conv_id,
                         &url,
                         viewport_rect,
-                        true,
+                        render_inactive,
                         proxy.clone(),
                         store.clone(),
+                        dl_slot_for_tab,
                     );
                     match res {
                         Ok(wv) => {
@@ -1009,8 +1321,11 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                                 &console_wv,
                                 &tabs,
                                 active_tab_id.as_deref(),
+                                window_visible.load(Ordering::Relaxed),
                                 viewport_visible,
+                                render_inactive,
                                 viewport_rect,
+                                &store,
                             );
                             let _ = reply.send(Ok(()));
                         }
@@ -1041,8 +1356,11 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                         &console_wv,
                         &tabs,
                         active_tab_id.as_deref(),
+                        window_visible.load(Ordering::Relaxed),
                         viewport_visible,
+                        store.config().render_inactive_tabs,
                         viewport_rect,
+                        &store,
                     );
                     let _ = reply.send(Ok(()));
                 }
@@ -1050,6 +1368,8 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                     active_tab_id = Some(conv_id.clone());
                     store.set_active_conv(Some(conv_id.clone()));
                     // Explicitly focusing a tab (e.g. login / inspection) reveals the console window.
+                    window_visible.store(true, Ordering::Relaxed);
+                    let _ = console_wv.set_visible(true);
                     window.set_visible(true);
                     window.set_minimized(false);
                     window.set_focus();
@@ -1061,14 +1381,28 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                         &console_wv,
                         &tabs,
                         active_tab_id.as_deref(),
+                        true,
                         viewport_visible,
+                        store.config().render_inactive_tabs,
                         viewport_rect,
+                        &store,
                     );
                     push_snapshot(&console_wv, &store, bridge_port);
                     let _ = reply.send(Ok(()));
                 }
                 GuiEvent::SetWindowVisible(vis) => {
+                    window_visible.store(vis, Ordering::Relaxed);
                     window.set_visible(vis);
+                    sync_tabs_layer(
+                        &console_wv,
+                        &tabs,
+                        active_tab_id.as_deref(),
+                        vis,
+                        viewport_visible,
+                        store.config().render_inactive_tabs,
+                        viewport_rect,
+                        &store,
+                    );
                     if vis {
                         window.set_minimized(false);
                         window.set_focus();
@@ -1080,13 +1414,6 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                         if viewport_visible {
                             let _ = console_wv.evaluate_script("typeof syncBrowserBounds === 'function' && syncBrowserBounds();");
                         }
-                        sync_tabs_layer(
-                            &console_wv,
-                            &tabs,
-                            active_tab_id.as_deref(),
-                            viewport_visible,
-                            viewport_rect,
-                        );
                         push_snapshot(&console_wv, &store, bridge_port);
                     }
                 }
@@ -1114,7 +1441,11 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                     let _ = console_wv.evaluate_script(&script);
                 }
                 GuiEvent::PushSnapshot => {
-                    push_snapshot(&console_wv, &store, bridge_port);
+                    if window_visible.load(Ordering::Relaxed)
+                        || !store.config().pause_console_ui_when_hidden
+                    {
+                        push_snapshot(&console_wv, &store, bridge_port);
+                    }
                 }
                 GuiEvent::ConsoleIpc(raw) => {
                     let msg: Value = match serde_json::from_str(&raw) {
@@ -1127,7 +1458,18 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                             push_snapshot(&console_wv, &store, bridge_port);
                         }
                         "hide_window" => {
+                            window_visible.store(false, Ordering::Relaxed);
                             window.set_visible(false);
+                            sync_tabs_layer(
+                                &console_wv,
+                                &tabs,
+                                active_tab_id.as_deref(),
+                                false,
+                                viewport_visible,
+                                store.config().render_inactive_tabs,
+                                viewport_rect,
+                                &store,
+                            );
                         }
                         "shutdown_daemon" => {
                             ui_watch_stop.store(true, Ordering::SeqCst);
@@ -1153,8 +1495,11 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                                 &console_wv,
                                 &tabs,
                                 active_tab_id.as_deref(),
+                                window_visible.load(Ordering::Relaxed),
                                 viewport_visible,
+                                store.config().render_inactive_tabs,
                                 viewport_rect,
+                                &store,
                             );
                         }
                         "client_error" => {
@@ -1216,9 +1561,10 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                                     &cid,
                                     &url,
                                     viewport_rect,
-                                    viewport_visible,
+                                    window_visible.load(Ordering::Relaxed) && viewport_visible,
                                     proxy.clone(),
                                     store.clone(),
+                                    None,
                                 ) {
                                     Ok(wv) => {
                                         tabs.insert(cid.clone(), wv);
@@ -1235,8 +1581,11 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                                 &console_wv,
                                 &tabs,
                                 active_tab_id.as_deref(),
+                                window_visible.load(Ordering::Relaxed),
                                 viewport_visible,
+                                store.config().render_inactive_tabs,
                                 viewport_rect,
+                                &store,
                             );
                             push_snapshot(&console_wv, &store, bridge_port);
                         }
@@ -1267,7 +1616,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                         "followup" => {
                             let cid = msg.get("conv_id").and_then(|x| x.as_str()).unwrap_or("");
                             let prompt = msg.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
-                            match scheduler.enqueue_followup(cid, prompt.to_string(), None, Some(true), None, None, Vec::new()) {
+                            match scheduler.enqueue_followup(cid, prompt.to_string(), None, Some(true), None, None, None, Vec::new()) {
                                 Ok(_) => {
                                     let lit = serde_json::to_string("追问已发送/排队").unwrap_or_default();
                                     let _ = console_wv.evaluate_script(&format!("window.__gwmToast && window.__gwmToast({lit});"));

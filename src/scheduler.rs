@@ -52,11 +52,15 @@ impl Scheduler {
             .spawn(move || {
                 while me.running.load(Ordering::SeqCst) {
                     me.tick();
-                    thread::sleep(if me.driver.real_delays() {
-                        Duration::from_millis(450)
+                    let sleep_ms = if !me.driver.real_delays() {
+                        20
+                    } else if me.store.live_slots_used() == 0 && !me.store.has_queued_work() {
+                        // Back off when completely idle to minimize CPU wakeups.
+                        900
                     } else {
-                        Duration::from_millis(20)
-                    });
+                        450
+                    };
+                    thread::sleep(Duration::from_millis(sleep_ms));
                 }
             })
             .expect("spawn scheduler thread");
@@ -170,6 +174,13 @@ impl Scheduler {
                     .as_deref()
                     .unwrap_or(&cfg.default_task_mode),
             ),
+            model: spec
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| cfg.default_model.clone()),
             humanize_mode: spec.humanize_mode.unwrap_or(cfg.default_humanize_mode),
             typing_preset: spec.typing_preset.unwrap_or(cfg.typing_profile.preset),
             drive_output: spec.drive_output.unwrap_or(DriveOutputMode::Auto),
@@ -200,6 +211,8 @@ impl Scheduler {
             detected_drive_urls: Vec::new(),
             mode_applied: None,
             mode_note: None,
+            model_applied: None,
+            model_note: None,
             typing_telemetry: None,
             crash_count: 0,
             retry_count: 0,
@@ -268,6 +281,7 @@ impl Scheduler {
         keep_context: Option<bool>,
         drive_output: Option<DriveOutputMode>,
         drive_folder_id: Option<String>,
+        model: Option<String>,
         attachments: Vec<crate::models::AttachmentSpec>,
     ) -> Result<ConversationRecord> {
         let prompt = prompt.trim().to_string();
@@ -303,6 +317,7 @@ impl Scheduler {
                     typing_preset: c.typing_preset,
                     drive_output: drive_output.unwrap_or(c.drive_output),
                     drive_folder_id: drive_folder_id.or_else(|| c.drive_folder_id.clone()),
+                    model,
                     attachments: attachments.clone(),
                 });
                 c.state = if launch_now {
@@ -474,9 +489,13 @@ impl Scheduler {
             .ok_or_else(|| anyhow::anyhow!("conversation not found: {conv_id}"))?;
         self.driver.ensure_tab(conv_id, &rec.gemini_url)?;
         let poll = self.driver.poll_response(conv_id, &cfg.selectors)?;
-        let (path, sha, bytes) =
-            self.store
-                .write_artifact(conv_id, &rec.title, &poll.url, &poll.text)?;
+        let (path, sha, bytes) = self.store.write_artifact_turn(
+            conv_id,
+            rec.turns.len().max(1),
+            &rec.title,
+            &poll.url,
+            &poll.text,
+        )?;
         let updated = self
             .store
             .update_conversation(conv_id, |c| {
@@ -621,7 +640,19 @@ impl Scheduler {
             );
             return;
         }
-        self.store.set_login_state(true, "已登录 / Gemini Web ready", Some(probe.clone()));
+        if probe.logged_in && !probe.login_wall {
+            self.store
+                .set_login_state(true, "已登录 / Gemini Web ready", Some(probe.clone()));
+        } else {
+            self.store.set_login_state(
+                false,
+                probe
+                    .diagnostic_note
+                    .clone()
+                    .unwrap_or_else(|| "未确认登录状态，请在内置浏览器检查".to_string()),
+                Some(probe.clone()),
+            );
+        }
 
         // Capture prior response count so follow-up turns detect the NEW response accurately.
         let baseline_resp_count = probe.response_count;
@@ -656,8 +687,8 @@ impl Scheduler {
             (rec.mode_applied.unwrap_or(true), rec.mode_note.clone())
         };
 
-        // 4. Prepare prompt text (optional upstream injection + humanization + optional Drive export hint).
-        let (mut raw_prompt, h_mode, t_preset, drive_mode, drive_folder, turn_attachments) =
+        // 3b. Prepare prompt text + optional model selection.
+        let (mut raw_prompt, h_mode, t_preset, drive_mode, drive_folder, turn_model, turn_attachments) =
             if is_followup {
                 match rec.pending_followup.clone() {
                     Some(pf) => (
@@ -666,6 +697,7 @@ impl Scheduler {
                         pf.typing_preset,
                         pf.drive_output,
                         pf.drive_folder_id,
+                        pf.model,
                         pf.attachments,
                     ),
                     None => {
@@ -687,9 +719,31 @@ impl Scheduler {
                     rec.typing_preset,
                     rec.drive_output,
                     rec.drive_folder_id.clone(),
+                    rec.model.clone(),
                     rec.attachments.clone(),
                 )
             };
+
+        let (model_applied, model_note) = if let Some(ref req_model) = turn_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"))
+        {
+            match self.driver.switch_model(conv_id, &cfg.selectors, req_model) {
+                Ok(rep) => {
+                    self.store.log(
+                        if rep.applied { "info" } else { "warn" },
+                        "model",
+                        Some(conv_id),
+                        format!("Model '{req_model}' => applied={} ({})", rep.applied, rep.note),
+                    );
+                    (Some(rep.applied), Some(rep.note))
+                }
+                Err(e) => (Some(false), Some(format!("model switch error: {e}"))),
+            }
+        } else {
+            (rec.model_applied, rec.model_note.clone())
+        };
 
         // 4.5 Deliver file / image / Google Drive attachments before typing prompt text.
         let mut attachment_results: Vec<crate::models::AttachmentResult> = Vec::new();
@@ -814,7 +868,8 @@ impl Scheduler {
         });
 
         // 6. Wait for Gemini Web response generation to start and stabilize.
-        let deadline = Instant::now() + Duration::from_secs(rec.timeout_secs);
+        let wait_started = Instant::now();
+        let deadline = wait_started + Duration::from_secs(rec.timeout_secs);
         let stable_needed = if self.driver.real_delays() {
             Duration::from_millis(cfg.response_stable_ms)
         } else {
@@ -826,9 +881,23 @@ impl Scheduler {
         let mut saw_new_response = false;
         let mut final_url = probe.url.clone();
         let mut final_remote_id = probe.detected_remote_id.clone();
+        let mut persisted_url = rec.gemini_url.clone();
+        let mut persisted_remote_id = rec.remote_chat_id.clone();
 
         loop {
-            thread::sleep(self.driver.poll_interval());
+            let sleep_dur = if self.driver.real_delays() {
+                let elapsed = wait_started.elapsed();
+                if elapsed >= Duration::from_secs(60) {
+                    Duration::from_millis(2200)
+                } else if elapsed >= Duration::from_secs(15) {
+                    Duration::from_millis(1500)
+                } else {
+                    self.driver.poll_interval()
+                }
+            } else {
+                self.driver.poll_interval()
+            };
+            thread::sleep(sleep_dur);
             let poll = match self.driver.poll_response(conv_id, &cfg.selectors) {
                 Ok(p) => p,
                 Err(e) => {
@@ -863,10 +932,15 @@ impl Scheduler {
             }
             if poll.remote_id.is_some() {
                 final_remote_id = poll.remote_id.clone();
-                let _ = self.store.update_conversation(conv_id, |c| {
-                    c.gemini_url = final_url.clone();
-                    c.remote_chat_id = final_remote_id.clone();
-                });
+                // Only persist state.json when the URL or remote_id actually changed.
+                if final_remote_id != persisted_remote_id || final_url != persisted_url {
+                    persisted_remote_id = final_remote_id.clone();
+                    persisted_url = final_url.clone();
+                    let _ = self.store.update_conversation(conv_id, |c| {
+                        c.gemini_url = final_url.clone();
+                        c.remote_chat_id = final_remote_id.clone();
+                    });
+                }
             }
 
             let is_new = poll.response_count > baseline_resp_count
@@ -899,8 +973,12 @@ impl Scheduler {
             c.state = ConversationState::Collecting;
         });
 
+        let turn_index = rec.turns.len() + 1;
         let (artifact_path, artifact_sha, artifact_bytes) =
-            match self.store.write_artifact(conv_id, &rec.title, &final_url, &last_text) {
+            match self
+                .store
+                .write_artifact_turn(conv_id, turn_index, &rec.title, &final_url, &last_text)
+            {
                 Ok(t) => t,
                 Err(e) => {
                     self.mark_crash_or_fail(conv_id, format!("failed to persist artifact: {e}"));
@@ -1013,17 +1091,20 @@ impl Scheduler {
         }
 
         let turn_entry = ConversationTurn {
-            turn_index: rec.turns.len() + 1,
+            turn_index,
             raw_prompt,
             sent_prompt: humanized.output.clone(),
             response_text: last_text.clone(),
             mode_applied,
             mode_note,
+            model_applied,
+            model_note: model_note.clone(),
             typing_duration_ms: plan.telemetry.actual_duration_ms,
             typo_corrections: plan.telemetry.typo_corrections,
             ime_chunks: plan.telemetry.ime_chunks,
             attachment_results: attachment_results.clone(),
             detected_drive_urls: links.clone(),
+            artifact_path: Some(artifact_path.clone()),
             timestamp: Utc::now(),
         };
 
@@ -1042,6 +1123,10 @@ impl Scheduler {
                     c.drive_artifact = Some(d.clone());
                 }
                 c.detected_drive_urls = links.clone();
+                if model_applied.is_some() {
+                    c.model_applied = model_applied;
+                    c.model_note = model_note.clone();
+                }
                 c.turns.push(turn_entry);
                 c.completed_at = Some(Utc::now());
                 c.error = None;

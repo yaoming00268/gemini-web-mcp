@@ -27,8 +27,10 @@ CLI SUBCOMMANDS:
                                           --attach FILE, --image IMG, --drive-file ID|URL, --drive-link URL,
                                           --drive off|auto|force, --drive-folder, --wait, --timeout)
   batch --file <spec.json> [--wait]       Dispatch parallel subtask DAG from JSON file
-  list [--parent ID] [--state STATE] [--details]
-                                          List tracked conversations as compact summaries (live Gemini URLs)
+  list [--parent ID] [--state STATE] [--limit N] [--offset N] [--details]
+                                          List newest conversations as compact summaries (default limit 20)
+  pack --dir <DIR> [--out FILE] [--max-bytes N]
+                                          Bundle repo tree + source files into one attachable Markdown file
   get <conv_id> [--full] [--offset N]     Show conversation details & collected output
   wait [--conv ID | --parent ID]          Wait for terminal completion (--timeout SECS)
   send <conv_id> --prompt "..." [--wait]  Send follow-up in a kept conversation reusing context
@@ -108,7 +110,7 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             }
             if let Some(v) = flag_val(rest, "--typing") {
                 if TypingPreset::parse(&v).is_none() {
-                    anyhow::bail!("invalid --typing '{v}' (expected natural|careful|brisk|stealth)");
+                    anyhow::bail!("invalid --typing '{v}' (expected paste|natural|careful|brisk|stealth)");
                 }
                 body["typing_preset"] = json!(v);
             }
@@ -135,6 +137,9 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             if let Some(v) = flag_val(rest, "--mode") {
                 body["task_mode"] = json!(v);
             }
+            if let Some(v) = flag_val(rest, "--model") {
+                body["model"] = json!(v);
+            }
             if has_flag(rest, "--keep-context") {
                 body["keep_context"] = json!(true);
             }
@@ -152,6 +157,9 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             }
             if let Some(v) = flag_val(rest, "--drive-folder") {
                 body["drive_folder_id"] = json!(v);
+            }
+            if let Some(v) = flag_val(rest, "--model") {
+                body["model"] = json!(v);
             }
             let atts = collect_attachment_flags(rest);
             if !atts.is_empty() {
@@ -195,10 +203,34 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             if let Some(v) = flag_val(rest, "--state") {
                 body["state"] = json!(v);
             }
+            if let Some(n) = flag_val_u64(rest, "--limit")? {
+                body["limit"] = json!(n);
+            }
+            if let Some(o) = flag_val_u64(rest, "--offset")? {
+                body["offset"] = json!(o);
+            }
             if has_flag(rest, "--details") {
                 body["include_details"] = json!(true);
             }
             dispatch_tool_call(cfg, allow_auto, "gemini_list_conversations", &body)?
+        }
+        "pack" => {
+            let dir = flag_val(rest, "--dir")
+                .ok_or_else(|| anyhow::anyhow!("--dir <DIR> is required"))?;
+            let out_path = flag_val(rest, "--out")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cfg.data_dir.join("artifacts").join("packed_context.md"));
+            let max_bytes = flag_val_u64(rest, "--max-bytes")?.unwrap_or(256 * 1024) as usize;
+            let (file_count, bytes, truncated) =
+                crate::drive::pack_dir_to_markdown(Path::new(&dir), &out_path, max_bytes)?;
+            json!({
+                "ok": true,
+                "dir": dir,
+                "out_path": out_path,
+                "files_packed": file_count,
+                "bytes": bytes,
+                "truncated": truncated
+            })
         }
         "get" => {
             let cid = rest
@@ -255,6 +287,9 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             }
             if let Some(v) = flag_val(rest, "--drive-folder") {
                 body["drive_folder_id"] = json!(v);
+            }
+            if let Some(v) = flag_val(rest, "--model") {
+                body["model"] = json!(v);
             }
             let atts = collect_attachment_flags(&rest[1..]);
             if !atts.is_empty() {

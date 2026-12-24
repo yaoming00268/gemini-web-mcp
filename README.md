@@ -8,10 +8,11 @@ A **Rust + pure SVG vector console + embedded Edge WebView2** MCP bridge that le
 
 ## Core Features
 
-1. **Gemini Web Task Mode & Human-like Input**
+1. **Gemini Web Task Mode, Model Routing & Fast Paste Input**
+   - `typing.rs`: Defaults to `paste` (`ClipboardEvent('paste')`, ~1s submit) with short cubic Bézier pointer glide; optional `natural` / `fast` / `careful` human-like typing cadence (IME chunks, punctuation/thinking pauses, optional typo+backspace outside code fences) remains available.
    - `humanizer.rs`: `none` / `light` / `natural` prompt softening that preserves code blocks, inline code, and URLs verbatim.
-   - `typing.rs`: Log-skewed keystroke intervals, punctuation/sentence/newline pauses, thinking pauses, Chinese IME (`compositionstart`/`update`/`end`) chunks, optional outside-code-fence typo + backspace correction, pre-submit pause, cubic Bézier pointer trajectory, and atomic `PasteText` for URLs (no character-by-character URL typos).
-   - Independent bilingual mode switching for `task` (the composer `对话 | 任务` segmented toggle — distinct from sidebar `/agent`), `agent`, `deep_research`, `canvas`, `thinking`, `pro`, `flash`, `fast`, and `default`, plus selector overrides and DOM probing (`probe`).
+   - Explicit `model` selection (`neon` for frontend/UI/SVG vs `helium` for backend/Rust/systems, plus `auto` recommendations via `gemini_preview_humanize` / `gemini_list_modes`) and bilingual mode switching for `task` (`对话 | 任务` toggle, distinct from sidebar `/agent`), `agent`, `deep_research`, `canvas`, `thinking`, `pro`, `flash`, `fast`, and `default`.
+   - Output reading stays strictly on normal visible DOM (with code-fence restoration) and legitimate Google Drive export.
 2. **Parallel DAG Execution & Anti-Crash Cleanup**
    - `depends_on` dependency ordering with cycle detection, upstream output injection, and configurable concurrency (`max_concurrency`, default `3`, range `1–8`) with staggered launch jitter.
    - **Durable harvest before deletion**: outputs are saved locally with SHA-256 verification before any remote chat is deleted.
@@ -26,7 +27,8 @@ A **Rust + pure SVG vector console + embedded Edge WebView2** MCP bridge that le
    - Send local files (`--attach`), images (`--image`), Drive files fetched via WebView2 (`--drive-file`), or pasted Drive links (`--drive-link`). Injection tries `ClipboardEvent('paste')` first, then falls back automatically to `DragEvent('drop')` and `<input type="file">`.
    - Extracts returned Google Drive / Docs links anywhere in Gemini's reply (bare text, CJK prose without spaces, markdown links, `<a href>` anchors, `google.com/url?q=` redirects, and open shadow DOM), skipping non-exportable folder links.
    - `drive.rs` wraps the local `gdrive` CLI (read-only operations, never `empty-trash`) with optional per-subprocess `drive.proxy` injection so you don't need a global/TUN proxy, plus direct WebView2 export (`fetch_drive_via_webview`) for explicit Drive/Docs URLs or IDs.
-   - `gemini_health` (`GET /api/health`) and `gemini_list_conversations` (`GET /api/conversations`) return **compact summaries by default** to keep agent context windows lean; opt in via `include_conversations`, `events_limit`, `include_config`, `full=true`, or `include_details=true`.
+   - `gemini_health` (`GET /api/health`), `gemini_list_conversations` (`GET /api/conversations`, default `limit=20`), and mutating endpoints (`submit`, `batch`, `wait`, `followup`, `collect`, `policy`, `delete`) return **compact summaries by default**; `wait` caps blocking calls at **55s** and reports actual `waited_secs`, `timeout_cap_secs`, `next_action`, and `fallback`.
+   - Performance & memory hygiene: background WebView2 tabs pause GPU rendering (`put_IsVisible(false)`), console JSON pushes pause while hidden, transient `__drive__` tabs auto-close after collection to free renderer RAM, `state.json` uses compact non-cloning JSON with change-only writes during polling, adaptive poll intervals reduce idle CPU, follow-ups write per-turn `<conv_id>_t<N>.md` artifacts, and non-Docs Drive `/file/d/` links use native WebView2 download with error-page detection.
 
 ## Installation
 

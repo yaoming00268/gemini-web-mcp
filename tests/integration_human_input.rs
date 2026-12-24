@@ -697,7 +697,11 @@ fn webview_drive_export_plan_base64_save_and_js() {
     )
     .unwrap();
     assert_eq!(file_plan.ext, "bin");
-    assert!(file_plan.export_url.contains("uc?export=download&id=1RawFileIdAbCdEfGh"));
+    assert!(
+        file_plan
+            .export_url
+            .contains("drive.usercontent.google.com/download?id=1RawFileIdAbCdEfGh")
+    );
 
     let decoded = decode_base64("SGVsbG8sIFdlYlZpZXcy\n").unwrap();
     assert_eq!(String::from_utf8(decoded).unwrap(), "Hello, WebView2");
@@ -1019,4 +1023,317 @@ assert.strictEqual(editor.value, 'https://docs.google.com/document/d/1PasteUrlTe
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn drive_link_first_delivery_missing_attachment_warning_and_pack_dir() {
+    let cfg = DriveConfig {
+        enabled: true,
+        folder_name: "GeminiWebMCP-Outputs".into(),
+        ..DriveConfig::default()
+    };
+    let h = humanize_prompt(
+        "请给出完整的重构方案和代码实现",
+        HumanizeMode::Light,
+        DriveOutputMode::Auto,
+        &cfg,
+        "ref1",
+        None,
+        None,
+        42,
+    );
+    assert!(h.drive_injected);
+    assert!(h.output.contains("GWM-ref1"));
+    assert!(h.output.contains("不要把大段正文或完整代码直接贴在对话框里"));
+
+    let en = humanize_prompt(
+        "Write the full implementation across multiple files",
+        HumanizeMode::Light,
+        DriveOutputMode::Auto,
+        &cfg,
+        "ref2",
+        None,
+        None,
+        42,
+    );
+    assert!(en.drive_injected);
+    assert!(en.output.contains("Do not paste the full body or large code blocks into chat"));
+
+    assert!(
+        gemini_web_mcp::humanizer::detect_missing_attachments_warning("请重构 src/main.rs 模块", false)
+            .is_some()
+    );
+    assert!(
+        gemini_web_mcp::humanizer::detect_missing_attachments_warning("请重构 src/main.rs 模块", true)
+            .is_none()
+    );
+    assert!(
+        gemini_web_mcp::humanizer::detect_missing_attachments_warning(
+            "重构以下片段:\n```rust\nfn a(){}\n```",
+            false
+        )
+        .is_none()
+    );
+    assert!(
+        gemini_web_mcp::humanizer::detect_missing_attachments_warning(
+            "请参考 https://docs.google.com/document/d/1abc/edit 重构",
+            false
+        )
+        .is_none()
+    );
+
+    let root = std::env::temp_dir().join(format!("gwm-pack-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("target/junk.rs"), "ignored").unwrap();
+    let out = root.join("bundle.md");
+    let (count, bytes, truncated) =
+        gemini_web_mcp::drive::pack_dir_to_markdown(&root, &out, 64 * 1024).unwrap();
+    assert_eq!(count, 1);
+    assert!(bytes > 0);
+    assert!(!truncated);
+    let md = std::fs::read_to_string(&out).unwrap();
+    assert!(md.contains("src/main.rs"));
+    assert!(!md.contains("target/junk.rs"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn paste_preset_uses_atomic_paste_and_finishes_under_2s() {
+    let long_prompt = "请帮我实现一个完整的 Rust 音频解码器。\n".repeat(70);
+    assert!(long_prompt.chars().count() > 1400);
+    let profile = TypingPreset::default().profile();
+    assert_eq!(profile.preset, TypingPreset::Paste);
+    let plan = build_typing_plan(&long_prompt, &profile, 42);
+    assert_eq!(reconstruct_text(&plan.steps), long_prompt.replace("\r\n", "\n"));
+    let paste_count = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, TypingStep::PasteText { .. }))
+        .count();
+    let char_count = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s, TypingStep::InsertChar { .. }))
+        .count();
+    assert_eq!(paste_count, 1);
+    assert_eq!(char_count, 0);
+    assert!(
+        plan.telemetry.estimated_duration_ms < 2_500,
+        "expected fast paste plan <2.5s, got {}ms",
+        plan.telemetry.estimated_duration_ms
+    );
+}
+
+#[test]
+fn sanitize_google_docs_text_restores_md_fences_and_strips_pua() {
+    let raw = "说明文字\n\u{ec03}fn main() { println!(\"hi\"); }\u{ec02}\n\u{f0b7}要点A\u{e907}\n";
+    let md = gemini_web_mcp::drive::sanitize_google_docs_text(raw, true);
+    assert!(md.contains("```\nfn main() { println!(\"hi\"); }\n```"), "got: {md}");
+    assert!(md.contains("- 要点A"), "got: {md}");
+    assert!(!md.contains('\u{ec03}') && !md.contains('\u{ec02}') && !md.contains('\u{e907}'));
+
+    let txt = gemini_web_mcp::drive::sanitize_google_docs_text(raw, false);
+    assert!(!txt.contains("```"));
+    assert!(!txt.contains('\u{ec03}') && !txt.contains('\u{ec02}'));
+    assert!(txt.contains("fn main()"));
+}
+
+#[test]
+fn health_summary_separates_historical_challenge_from_active_fallback_and_syncs_login() {
+    use gemini_web_mcp::driver::MockBrowserDriver;
+    use gemini_web_mcp::models::{ConversationState, DomProbeResult, SubtaskSpec};
+    use gemini_web_mcp::scheduler::Scheduler;
+    use gemini_web_mcp::state::AppStore;
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("gwm-health-test-{}", uuid::Uuid::new_v4().simple()));
+    let cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    let store = AppStore::new(cfg, "webview2").unwrap();
+    let sched = Scheduler::new(store.clone(), Arc::new(MockBrowserDriver::new()));
+    let rec = sched
+        .enqueue_subtask(SubtaskSpec {
+            subtask_id: Some("old".into()),
+            parent_task_id: Some("p".into()),
+            title: Some("old wall".into()),
+            prompt: "hi".into(),
+            task_mode: Some("task".into()),
+            model: None,
+            keep_context: Some(false),
+            auto_delete_on_collect: Some(true),
+            humanize_mode: None,
+            typing_preset: None,
+            drive_output: Some(DriveOutputMode::Off),
+            drive_folder_id: None,
+            expected_output_format: None,
+            attachments: vec![],
+            depends_on: vec![],
+            priority: 0,
+            timeout_secs: Some(60),
+            inject_upstream_outputs: false,
+            wait: false,
+            wait_timeout_secs: None,
+        })
+        .unwrap();
+    let mut old_rec = rec;
+    old_rec.state = ConversationState::ChallengeRequired;
+    old_rec.updated_at = chrono::Utc::now() - chrono::Duration::hours(22);
+    store.insert_conversation(old_rec).unwrap();
+    // Simulate a live logged-in probe with no active walls.
+    let probe = DomProbeResult {
+        logged_in: false,
+        login_wall: false,
+        challenge_wall: false,
+        rate_limited: false,
+        ..DomProbeResult::default()
+    };
+    store.set_login_state(true, "test", Some(probe));
+    let hs = store.health_summary(17865, false, 0, false);
+    assert_eq!(hs.challenge_required_conversations, 1);
+    assert_eq!(hs.active_challenge_count, 0);
+    assert_eq!(hs.historical_challenge_count, 1);
+    assert!(!hs.fallback.fallback_recommended);
+    // Top-level logged_in must remain strictly consistent with last_probe.logged_in.
+    assert!(!hs.logged_in);
+    assert!(hs.webview2_drive_fallback);
+    assert!(!hs.drive_available);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn missing_attachments_warning_skips_greenfield_readme_generation() {
+    use gemini_web_mcp::humanizer::detect_missing_attachments_warning;
+    assert!(detect_missing_attachments_warning("请从零撰写一份 README.md 并说明 Cargo.toml 用法", false).is_none());
+    assert!(detect_missing_attachments_warning("请重构 src/main.rs 并拆分模块", false).is_some());
+}
+
+#[test]
+fn model_selection_and_recommendation_route_frontend_neon_backend_helium() {
+    use gemini_web_mcp::models::{model_candidate_labels, recommend_model_for_prompt};
+    assert_eq!(model_candidate_labels("neon"), vec!["Neon", "氖"]);
+    assert_eq!(model_candidate_labels("helium"), vec!["Helium", "氦"]);
+    assert!(model_candidate_labels("auto").is_empty());
+    assert_eq!(recommend_model_for_prompt("设计一个带玻璃质感的矢量前端 UI 动画组件").0, "neon");
+    assert_eq!(recommend_model_for_prompt("实现高并发 Rust 异步音频解码后端与 SQL 存储").0, "helium");
+}
+
+#[test]
+fn tab_render_stats_and_hidden_defaults_reduce_overhead() {
+    use gemini_web_mcp::state::AppStore;
+    let dir = std::env::temp_dir().join(format!("gwm-render-test-{}", uuid::Uuid::new_v4().simple()));
+    let cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    assert!(!cfg.render_inactive_tabs);
+    assert!(cfg.pause_console_ui_when_hidden);
+    let store = AppStore::new(cfg, "webview2").unwrap();
+    store.set_tab_render_stats(4, 1);
+    let hs = store.health_summary(17865, false, 0, false);
+    assert_eq!(hs.open_tabs, 4);
+    assert_eq!(hs.visible_tabs, 1);
+    assert_eq!(hs.hidden_tabs, 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn google_error_page_and_drive_file_plan_detection() {
+    use gemini_web_mcp::drive::{
+        build_drive_file_download_plan, is_bare_drive_id, is_google_error_page,
+    };
+
+    assert!(is_google_error_page("网页未找到", "", "text/html"));
+    assert!(is_google_error_page("Google Drive", "<html>抱歉，您请求的文件不存在</html>", "text/html"));
+    assert!(is_google_error_page("Page not found", "404. That's an error.", "text/html"));
+    assert!(is_google_error_page("Doc", "<html><a href='https://accounts.google.com/ServiceLogin'>Sign in</a></html>", "text/html"));
+    // Real documents mentioning error strings inside large bodies must NOT be rejected.
+    let big_doc = format!("Technical guide discussing Page not found handling. {}", "x".repeat(5000));
+    assert!(!is_google_error_page("Rust Error Handling Guide", &big_doc, "text/markdown"));
+    assert!(!is_google_error_page("main.rs", "fn main() { println!(\"网页未找到\"); }", "text/x-rust"));
+
+    assert!(is_bare_drive_id("1mqG8GrtABCDEF123456"));
+    assert!(!is_bare_drive_id("https://docs.google.com/document/d/123/edit"));
+    assert!(!is_bare_drive_id("https://drive.google.com/file/d/123/view"));
+
+    let plan = build_drive_file_download_plan("1mqG8GrtABCDEF123456");
+    assert_eq!(plan.origin_page_url, "https://drive.google.com/file/d/1mqG8GrtABCDEF123456/view");
+    assert!(plan.export_url.contains("drive.usercontent.google.com/download?id=1mqG8GrtABCDEF123456"));
+    assert!(plan.fallback_page_url.is_none());
+}
+
+#[test]
+fn sanitize_google_docs_collapses_double_fences_and_adds_table_separator() {
+    use gemini_web_mcp::drive::sanitize_google_docs_text;
+
+    let raw = "Intro\n```\n```rust\nfn main() {}\n```\n```\n\n| Name | Role |\n| Neon | UI |\n| Helium | Systems |\n";
+    let md = sanitize_google_docs_text(raw, true);
+    assert!(md.contains("```rust\nfn main() {}\n```"), "got: {md}");
+    assert!(!md.contains("```\n```rust"), "double fence not collapsed: {md}");
+    assert!(md.contains("| Name | Role |\n| --- | --- |\n| Neon | UI |"), "missing table separator: {md}");
+
+    // Existing valid table separator must not be duplicated.
+    let already_ok = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+    let md2 = sanitize_google_docs_text(already_ok, true);
+    assert_eq!(md2.matches("---").count(), 2, "separator duplicated: {md2}");
+}
+
+#[test]
+fn write_artifact_turn_preserves_prior_turn_files() {
+    use gemini_web_mcp::state::AppStore;
+    let dir = std::env::temp_dir().join(format!("gwm-turn-art-{}", uuid::Uuid::new_v4().simple()));
+    let cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    let store = AppStore::new(cfg, "mock").unwrap();
+
+    let (p1, _, _) = store
+        .write_artifact_turn("c_test123", 1, "Turn Test", "https://gemini.google.com/app/1", "turn one body")
+        .unwrap();
+    let (p2, _, _) = store
+        .write_artifact_turn("c_test123", 2, "Turn Test", "https://gemini.google.com/app/1", "turn two body")
+        .unwrap();
+
+    assert_ne!(p1, p2);
+    assert!(p1.file_name().unwrap().to_string_lossy() == "c_test123.md");
+    assert!(p2.file_name().unwrap().to_string_lossy() == "c_test123_t2.md");
+    assert!(std::fs::read_to_string(&p1).unwrap().contains("turn one body"));
+    assert!(std::fs::read_to_string(&p2).unwrap().contains("turn two body"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unloaded_blank_tab_probe_does_not_overwrite_logged_in_state() {
+    use gemini_web_mcp::models::DomProbeResult;
+    use gemini_web_mcp::state::AppStore;
+    let dir = std::env::temp_dir().join(format!("gwm-probe-guard-{}", uuid::Uuid::new_v4().simple()));
+    let cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    let store = AppStore::new(cfg, "webview2").unwrap();
+
+    let signed_in = DomProbeResult {
+        title: "Gemini".into(),
+        logged_in: true,
+        input_found: true,
+        ..DomProbeResult::default()
+    };
+    store.set_login_state(true, "ready", Some(signed_in));
+    assert!(store.health_summary(17865, false, 0, false).logged_in);
+
+    // Concurrent background tab still loading (blank title, no input, no wall).
+    let blank_loading = DomProbeResult {
+        title: String::new(),
+        logged_in: false,
+        login_wall: false,
+        challenge_wall: false,
+        rate_limited: false,
+        input_found: false,
+        ..DomProbeResult::default()
+    };
+    store.set_login_state(false, "loading", Some(blank_loading));
+    assert!(store.health_summary(17865, false, 0, false).logged_in);
+
+    // A genuine login_wall MUST still flip logged_in to false.
+    let wall = DomProbeResult {
+        title: "Sign in".into(),
+        logged_in: false,
+        login_wall: true,
+        ..DomProbeResult::default()
+    };
+    store.set_login_state(false, "sign in required", Some(wall));
+    assert!(!store.health_summary(17865, false, 0, false).logged_in);
+    let _ = std::fs::remove_dir_all(dir);
 }

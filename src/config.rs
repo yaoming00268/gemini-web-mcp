@@ -30,12 +30,15 @@ impl HumanizeMode {
     }
 }
 
-/// Named typing cadence presets mirroring human behavior.
+/// Named input cadence presets controlling clipboard paste vs human-like typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TypingPreset {
-    /// Balanced natural speed (~300 CPM, occasional brief pauses, 1.5% typo fix).
+    /// Default fast path: brief Bézier pointer glide + single ClipboardEvent('paste')
+    /// + short pre-submit review pause (~1s total instead of minutes of typing).
     #[default]
+    Paste,
+    /// Balanced natural speed (~300 CPM, occasional brief pauses, 1.5% typo fix).
     Natural,
     /// Slower deliberate typing (~200 CPM, longer thinking pauses, 1.0% typo fix).
     Careful,
@@ -48,6 +51,7 @@ pub enum TypingPreset {
 impl TypingPreset {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "paste" | "clipboard" | "fast_paste" => Some(Self::Paste),
             "natural" | "default" => Some(Self::Natural),
             "careful" | "slow" => Some(Self::Careful),
             "brisk" | "fast" => Some(Self::Brisk),
@@ -58,6 +62,21 @@ impl TypingPreset {
 
     pub fn profile(&self) -> TypingProfile {
         match self {
+            Self::Paste => TypingProfile {
+                preset: *self,
+                base_cpm: 6000,
+                jitter_ratio: 0.15,
+                punctuation_pause_ms: (0, 0),
+                sentence_pause_ms: (0, 0),
+                newline_pause_ms: (0, 0),
+                thinking_pause_prob: 0.0,
+                thinking_pause_ms: (0, 0),
+                typo_prob: 0.0,
+                ime_chunk_chars: (1, 1),
+                ime_compose_ms: (0, 0),
+                pre_submit_pause_ms: (450, 950),
+                bezier_move_steps: 6,
+            },
             Self::Natural => TypingProfile {
                 preset: *self,
                 base_cpm: 300,
@@ -141,7 +160,7 @@ pub struct TypingProfile {
 
 impl Default for TypingProfile {
     fn default() -> Self {
-        TypingPreset::Natural.profile()
+        TypingPreset::Paste.profile()
     }
 }
 
@@ -202,6 +221,8 @@ pub struct AppConfig {
     pub max_concurrency: usize,
     pub launch_stagger_ms: (u64, u64),
     pub default_task_mode: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
     pub default_humanize_mode: HumanizeMode,
     pub typing_profile: TypingProfile,
     pub default_keep_context: bool,
@@ -209,10 +230,20 @@ pub struct AppConfig {
     pub response_stable_ms: u64,
     pub default_timeout_secs: u64,
     pub auto_start_gui: bool,
+    /// When false (default), background/hidden worker WebViews stop GPU UI painting (`put_IsVisible(false)`).
+    #[serde(default)]
+    pub render_inactive_tabs: bool,
+    /// When true (default), stop pushing live JSON snapshots to the console WebView while the window is hidden.
+    #[serde(default = "default_true")]
+    pub pause_console_ui_when_hidden: bool,
     pub max_crash_retries: u32,
     pub max_inline_response_chars: usize,
     pub drive: DriveConfig,
     pub selectors: SelectorOverrides,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -228,6 +259,7 @@ impl Default for AppConfig {
             max_concurrency: 3,
             launch_stagger_ms: (1600, 4200),
             default_task_mode: "task".to_string(),
+            default_model: None,
             default_humanize_mode: HumanizeMode::Light,
             typing_profile: TypingProfile::default(),
             default_keep_context: false,
@@ -235,6 +267,8 @@ impl Default for AppConfig {
             response_stable_ms: 2800,
             default_timeout_secs: 300,
             auto_start_gui: true,
+            render_inactive_tabs: false,
+            pause_console_ui_when_hidden: true,
             max_crash_retries: 2,
             max_inline_response_chars: 12_000,
             drive: DriveConfig::default(),
@@ -486,6 +520,26 @@ impl AppConfig {
         }
         if let Some(v) = patch.get("auto_start_gui").and_then(|x| x.as_bool()) {
             self.auto_start_gui = v;
+        }
+        if let Some(v) = patch.get("render_inactive_tabs").and_then(|x| x.as_bool()) {
+            self.render_inactive_tabs = v;
+        }
+        if let Some(v) = patch.get("pause_console_ui_when_hidden").and_then(|x| x.as_bool()) {
+            self.pause_console_ui_when_hidden = v;
+        }
+        if let Some(v) = patch.get("default_model").or_else(|| patch.get("model")) {
+            if v.is_null() {
+                self.default_model = None;
+            } else if let Some(s) = v.as_str() {
+                let t = s.trim();
+                self.default_model = if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(t.to_string())
+                };
+            } else {
+                anyhow::bail!("default_model must be a string or null");
+            }
         }
         if let Some(v) = patch.get("max_inline_response_chars").and_then(|x| x.as_u64()) {
             self.max_inline_response_chars = v as usize;

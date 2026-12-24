@@ -1,11 +1,15 @@
 use crate::config::AppConfig;
 use crate::drive::{ensure_artifact_subdir, DriveCollector};
 use crate::models::{
-    ConversationState, DaemonInfo, DriveOutputMode, SubtaskSpec,
+    ConversationRecord, ConversationState, DaemonInfo, DriveOutputMode, FallbackSignal, SubtaskSpec,
 };
 use crate::scheduler::Scheduler;
 use crate::typing::build_typing_plan;
-use crate::humanizer::humanize_prompt;
+use crate::humanizer::{detect_missing_attachments_warning, humanize_prompt};
+
+/// Upper bound on any single blocking HTTP wait call so MCP clients with ~180s
+/// request deadlines receive a structured progress snapshot instead of timing out.
+pub const MAX_SYNC_WAIT_SECS: u64 = 55;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -421,7 +425,7 @@ impl BridgeHttpServer {
                 let preset = parse_optional_enum(
                     body,
                     "typing_preset",
-                    "natural|careful|brisk|stealth",
+                    "paste|natural|careful|brisk|stealth",
                     crate::config::TypingPreset::parse,
                 )?
                 .unwrap_or(cfg.typing_profile.preset);
@@ -441,53 +445,104 @@ impl BridgeHttpServer {
                 let seed = fastrand::u64(..);
                 let h = humanize_prompt(prompt, hmode, dmode, &cfg.drive, tag, fmt, folder, seed);
                 let plan = build_typing_plan(&h.output, &preset.profile(), seed.wrapping_add(7));
+                let (rec_model, rec_reason) = crate::models::recommend_model_for_prompt(prompt);
+                let has_att = body
+                    .get("attachments")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let warnings: Vec<String> = detect_missing_attachments_warning(prompt, has_att)
+                    .into_iter()
+                    .collect();
                 Ok(json!({
                     "ok": true,
                     "data": {
                         "humanized": h,
                         "typing_telemetry": plan.telemetry,
                         "step_count": plan.steps.len(),
+                        "recommended_model": rec_model,
+                        "recommended_model_reason": rec_reason,
+                        "warnings": warnings,
                     }
                 }))
             })(),
             ("POST", "/api/subtasks") => {
+                let include_details = match parse_optional_bool(body, "include_details") {
+                    Ok(v) => v.unwrap_or(false),
+                    Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+                };
                 let parsed: Result<SubtaskSpec> = serde_json::from_value(body.clone()).map_err(Into::into);
                 parsed.and_then(|spec| {
                     let wait = spec.wait;
-                    let wait_timeout = spec.wait_timeout_secs.unwrap_or(spec.timeout_secs.unwrap_or(180));
+                    let requested = spec
+                        .wait_timeout_secs
+                        .unwrap_or(spec.timeout_secs.unwrap_or(MAX_SYNC_WAIT_SECS));
+                    let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
+                    let warnings: Vec<String> =
+                        detect_missing_attachments_warning(&spec.prompt, !spec.attachments.is_empty())
+                            .into_iter()
+                            .collect();
                     let rec = self.scheduler.enqueue_subtask(spec)?;
                     self.scheduler.tick();
+                    let wait_start = std::time::Instant::now();
                     let final_rec = if wait {
-                        self.scheduler.wait_for_conversation(&rec.conv_id, wait_timeout)?
+                        self.scheduler.wait_for_conversation(&rec.conv_id, capped)?
                     } else {
                         rec
                     };
-                    Ok(json!({ "ok": true, "data": final_rec }))
+                    let elapsed = wait_start.elapsed().as_secs_f64();
+                    let data = record_or_summary(&final_rec, include_details);
+                    let mut resp = json!({ "ok": true, "data": data, "warnings": warnings });
+                    if wait {
+                        attach_wait_meta(&mut resp, &[&final_rec], requested, capped, elapsed);
+                    }
+                    Ok(resp)
                 })
             }
             ("POST", "/api/batch") => {
+                let include_details = match parse_optional_bool(body, "include_details") {
+                    Ok(v) => v.unwrap_or(false),
+                    Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+                };
                 let parent_id = body
                     .get("parent_task_id")
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 let wait_all = body.get("wait_all").and_then(|v| v.as_bool()).unwrap_or(false);
-                let wait_timeout = body
+                let requested = body
                     .get("wait_timeout_secs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(300);
+                    .unwrap_or(MAX_SYNC_WAIT_SECS);
+                let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
                 let specs_val = body.get("subtasks").cloned().unwrap_or_else(|| json!([]));
                 let parsed: Result<Vec<SubtaskSpec>> =
                     serde_json::from_value(specs_val).map_err(Into::into);
                 parsed.and_then(|specs| {
+                    let mut warnings = Vec::new();
+                    for s in &specs {
+                        if let Some(w) =
+                            detect_missing_attachments_warning(&s.prompt, !s.attachments.is_empty())
+                        {
+                            let label = s.subtask_id.as_deref().unwrap_or("subtask");
+                            warnings.push(format!("[{label}] {w}"));
+                        }
+                    }
                     let recs = self.scheduler.enqueue_batch(parent_id, specs)?;
                     self.scheduler.tick();
                     let batch_id = recs.first().map(|r| r.parent_task_id.clone()).unwrap_or_default();
+                    let wait_start = std::time::Instant::now();
                     let out = if wait_all {
-                        self.scheduler.wait_for_batch(&batch_id, wait_timeout)
+                        self.scheduler.wait_for_batch(&batch_id, capped)
                     } else {
                         recs
                     };
-                    Ok(json!({ "ok": true, "parent_task_id": batch_id, "data": out }))
+                    let elapsed = wait_start.elapsed().as_secs_f64();
+                    let data = records_or_summaries(&out, include_details);
+                    let mut resp = json!({ "ok": true, "parent_task_id": batch_id, "warnings": warnings, "data": data });
+                    if wait_all {
+                        let refs: Vec<&ConversationRecord> = out.iter().collect();
+                        attach_wait_meta(&mut resp, &refs, requested, capped, elapsed);
+                    }
+                    Ok(resp)
                 })
             }
             ("GET", "/api/conversations") => {
@@ -508,12 +563,58 @@ impl BridgeHttpServer {
                     Ok(v) => v.unwrap_or(false),
                     Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
                 };
+                let limit = match parse_query_usize(query, "limit") {
+                    Ok(Some(0)) => {
+                        return (
+                            400,
+                            json!({ "ok": false, "error": "invalid query parameter limit='0' (expected 1..=200)" }),
+                        )
+                    }
+                    Ok(Some(n)) if n > 200 => {
+                        return (
+                            400,
+                            json!({ "ok": false, "error": format!("invalid query parameter limit='{n}' (expected 1..=200)") }),
+                        )
+                    }
+                    Ok(v) => v.unwrap_or(20),
+                    Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+                };
+                let offset = match parse_query_usize(query, "offset") {
+                    Ok(v) => v.unwrap_or(0),
+                    Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+                };
                 if include_details {
-                    let list = store.list_conversations(parent, state);
-                    Ok(json!({ "ok": true, "data": list }))
+                    let mut list = store.list_conversations(parent, state);
+                    list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+                    let total = list.len();
+                    let paged: Vec<_> = list.into_iter().skip(offset).take(limit).collect();
+                    let returned = paged.len();
+                    let truncated = offset + returned < total;
+                    Ok(json!({
+                        "ok": true,
+                        "total": total,
+                        "returned": returned,
+                        "offset": offset,
+                        "limit": limit,
+                        "truncated": truncated,
+                        "data": paged
+                    }))
                 } else {
-                    let list = store.list_conversation_summaries(parent, state);
-                    Ok(json!({ "ok": true, "data": list }))
+                    let mut list = store.list_conversation_summaries(parent, state);
+                    list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+                    let total = list.len();
+                    let paged: Vec<_> = list.into_iter().skip(offset).take(limit).collect();
+                    let returned = paged.len();
+                    let truncated = offset + returned < total;
+                    Ok(json!({
+                        "ok": true,
+                        "total": total,
+                        "returned": returned,
+                        "offset": offset,
+                        "limit": limit,
+                        "truncated": truncated,
+                        "data": paged
+                    }))
                 }
             }
             ("GET", p) if p.starts_with("/api/conversations/") => {
@@ -524,23 +625,48 @@ impl BridgeHttpServer {
                 }
             }
             ("POST", "/api/wait") => {
-                let timeout = body.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(180);
+                let include_details = match parse_optional_bool(body, "include_details") {
+                    Ok(v) => v.unwrap_or(false),
+                    Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+                };
+                let requested = body
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(MAX_SYNC_WAIT_SECS);
+                let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
+                let wait_start = std::time::Instant::now();
                 if let Some(cid) = body.get("conv_id").and_then(|v| v.as_str()) {
                     self.scheduler
-                        .wait_for_conversation(cid, timeout)
-                        .map(|r| json!({ "ok": true, "data": r }))
+                        .wait_for_conversation(cid, capped)
+                        .map(|r| {
+                            let elapsed = wait_start.elapsed().as_secs_f64();
+                            let data = record_or_summary(&r, include_details);
+                            let mut resp = json!({ "ok": true, "data": data });
+                            attach_wait_meta(&mut resp, &[&r], requested, capped, elapsed);
+                            resp
+                        })
                 } else if let Some(pid) = body.get("parent_task_id").and_then(|v| v.as_str()) {
-                    let list = self.scheduler.wait_for_batch(pid, timeout);
-                    Ok(json!({ "ok": true, "data": list }))
+                    let list = self.scheduler.wait_for_batch(pid, capped);
+                    let elapsed = wait_start.elapsed().as_secs_f64();
+                    let data = records_or_summaries(&list, include_details);
+                    let mut resp = json!({ "ok": true, "data": data });
+                    let refs: Vec<&ConversationRecord> = list.iter().collect();
+                    attach_wait_meta(&mut resp, &refs, requested, capped, elapsed);
+                    Ok(resp)
                 } else {
                     Err(anyhow::anyhow!("conv_id or parent_task_id is required"))
                 }
             }
             ("POST", "/api/followup") => (|| -> Result<Value> {
+                let include_details = parse_optional_bool(body, "include_details")?.unwrap_or(false);
                 let cid = body.get("conv_id").and_then(|v| v.as_str()).unwrap_or("");
                 let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
                 let wait = body.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
-                let wait_timeout = body.get("wait_timeout_secs").and_then(|v| v.as_u64()).unwrap_or(180);
+                let requested = body
+                    .get("wait_timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(MAX_SYNC_WAIT_SECS);
+                let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
                 let hmode = parse_optional_enum(
                     body,
                     "humanize_mode",
@@ -558,11 +684,28 @@ impl BridgeHttpServer {
                     .get("drive_folder_id")
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                let model = body
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 let attachments: Vec<crate::models::AttachmentSpec> = match body.get("attachments") {
                     None | Some(Value::Null) => Vec::new(),
                     Some(v) => serde_json::from_value(v.clone())
                         .context("invalid attachments array")?,
                 };
+                // Suppress missing-attachment warning when continuing a conversation that already has
+                // attachments or prior turn context.
+                let conv_has_context = store.get_conversation(cid).is_some_and(|c| {
+                    !c.attachments.is_empty() || !c.attachment_results.is_empty() || !c.turns.is_empty()
+                });
+                let warnings: Vec<String> = detect_missing_attachments_warning(
+                    prompt,
+                    !attachments.is_empty() || conv_has_context,
+                )
+                .into_iter()
+                .collect();
                 let rec = self.scheduler.enqueue_followup(
                     cid,
                     prompt.to_string(),
@@ -570,22 +713,32 @@ impl BridgeHttpServer {
                     keep,
                     dmode,
                     dfolder,
+                    model,
                     attachments,
                 )?;
+                let wait_start = std::time::Instant::now();
                 let out = if wait {
-                    self.scheduler.wait_for_conversation(&rec.conv_id, wait_timeout)?
+                    self.scheduler.wait_for_conversation(&rec.conv_id, capped)?
                 } else {
                     rec
                 };
-                Ok(json!({ "ok": true, "data": out }))
+                let elapsed = wait_start.elapsed().as_secs_f64();
+                let data = record_or_summary(&out, include_details);
+                let mut resp = json!({ "ok": true, "warnings": warnings, "data": data });
+                if wait {
+                    attach_wait_meta(&mut resp, &[&out], requested, capped, elapsed);
+                }
+                Ok(resp)
             })(),
-            ("POST", "/api/collect") => {
+            ("POST", "/api/collect") => (|| -> Result<Value> {
+                let include_details = parse_optional_bool(body, "include_details")?.unwrap_or(false);
                 let cid = body.get("conv_id").and_then(|v| v.as_str()).unwrap_or("");
                 self.scheduler
                     .collect_now(cid)
-                    .map(|r| json!({ "ok": true, "data": r }))
-            }
+                    .map(|r| json!({ "ok": true, "data": record_or_summary(&r, include_details) }))
+            })(),
             ("POST", "/api/policy") => (|| -> Result<Value> {
+                let include_details = parse_optional_bool(body, "include_details")?.unwrap_or(false);
                 let cid = body.get("conv_id").and_then(|v| v.as_str()).unwrap_or("");
                 let keep = body
                     .get("keep_context")
@@ -594,15 +747,16 @@ impl BridgeHttpServer {
                 let auto_del = parse_optional_bool(body, "auto_delete_on_collect")?;
                 self.scheduler
                     .set_context_policy(cid, keep, auto_del)
-                    .map(|r| json!({ "ok": true, "data": r }))
+                    .map(|r| json!({ "ok": true, "data": record_or_summary(&r, include_details) }))
             })(),
             ("POST", "/api/delete") => (|| -> Result<Value> {
+                let include_details = parse_optional_bool(body, "include_details")?.unwrap_or(false);
                 let cid = body.get("conv_id").and_then(|v| v.as_str()).unwrap_or("");
                 let force = parse_optional_bool(body, "force")?.unwrap_or(false);
                 let purge = parse_optional_bool(body, "purge_local_record")?.unwrap_or(false);
                 self.scheduler
                     .delete_conversation(cid, force, purge)
-                    .map(|r| json!({ "ok": true, "data": r }))
+                    .map(|r| json!({ "ok": true, "data": record_or_summary(&r, include_details) }))
             })(),
             ("POST", "/api/focus") => {
                 let cid = body.get("conv_id").and_then(|v| v.as_str()).unwrap_or("__login__");
@@ -719,7 +873,16 @@ impl BridgeHttpServer {
                             c.drive_artifact = Some(dref.clone());
                         });
                     }
-                    let preview = DriveCollector::read_text_preview(&dref.local_path, 4000);
+                    let preview_chars = body
+                        .get("preview_chars")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n.min(12_000) as usize)
+                        .unwrap_or(1_200);
+                    let preview = if preview_chars > 0 {
+                        Some(DriveCollector::read_text_preview(&dref.local_path, preview_chars))
+                    } else {
+                        None
+                    };
                     store.log(
                         "info",
                         "drive",
@@ -729,7 +892,11 @@ impl BridgeHttpServer {
                             dref.name, dref.size_bytes
                         ),
                     );
-                    json!({ "ok": true, "source": source, "data": dref, "preview": preview })
+                    let mut resp = json!({ "ok": true, "source": source, "data": dref });
+                    if let Some(p) = preview {
+                        resp["preview"] = json!(p);
+                    }
+                    resp
                 })
             }
             ("POST", "/api/window") => (|| -> Result<Value> {
@@ -903,6 +1070,137 @@ where
 
 fn parse_state(s: &str) -> Option<ConversationState> {
     serde_json::from_value(Value::String(s.trim().to_ascii_lowercase())).ok()
+}
+
+fn attach_wait_meta(
+    resp: &mut Value,
+    records: &[&ConversationRecord],
+    requested_timeout: u64,
+    capped_timeout: u64,
+    elapsed_secs: f64,
+) {
+    let total = records.len();
+    let terminal = records.iter().filter(|r| r.state.is_terminal()).count();
+    let live = records.iter().filter(|r| r.state.occupies_live_slot()).count();
+    let queued = records
+        .iter()
+        .filter(|r| matches!(r.state, ConversationState::Queued | ConversationState::WaitingDeps))
+        .count();
+    let deleted = records.iter().filter(|r| r.deleted_remote).count();
+    let kept_active = records
+        .iter()
+        .filter(|r| r.state == ConversationState::KeptActive)
+        .count();
+    let challenge_ids: Vec<String> = records
+        .iter()
+        .filter(|r| r.state == ConversationState::ChallengeRequired)
+        .map(|r| r.conv_id.clone())
+        .collect();
+    let login_ids: Vec<String> = records
+        .iter()
+        .filter(|r| r.state == ConversationState::LoginRequired)
+        .map(|r| r.conv_id.clone())
+        .collect();
+    let rate_ids: Vec<String> = records
+        .iter()
+        .filter(|r| r.state == ConversationState::RateLimited)
+        .map(|r| r.conv_id.clone())
+        .collect();
+    let failed = records
+        .iter()
+        .filter(|r| matches!(r.state, ConversationState::Failed | ConversationState::Crashed))
+        .count();
+    let fallback = if !challenge_ids.is_empty() {
+        FallbackSignal {
+            fallback_recommended: true,
+            fallback_reason: Some("challenge_required".to_string()),
+            retryable: false,
+            affected_conv_ids: challenge_ids.clone(),
+        }
+    } else if !login_ids.is_empty() {
+        FallbackSignal {
+            fallback_recommended: true,
+            fallback_reason: Some("login_required".to_string()),
+            retryable: false,
+            affected_conv_ids: login_ids.clone(),
+        }
+    } else if !rate_ids.is_empty() {
+        FallbackSignal {
+            fallback_recommended: true,
+            fallback_reason: Some("rate_limited".to_string()),
+            retryable: true,
+            affected_conv_ids: rate_ids.clone(),
+        }
+    } else {
+        FallbackSignal::default()
+    };
+    let completed = total == 0 || terminal == total;
+    let next_action = if fallback.fallback_recommended {
+        "fallback_local"
+    } else if completed {
+        "done"
+    } else {
+        "poll_wait"
+    };
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("completed".into(), json!(completed));
+        obj.insert("timed_out".into(), json!(!completed));
+        obj.insert("wait_capped".into(), json!(requested_timeout > capped_timeout));
+        obj.insert("requested_timeout_secs".into(), json!(requested_timeout));
+        obj.insert("timeout_cap_secs".into(), json!(capped_timeout));
+        let rounded_1dp = (elapsed_secs * 10.0).round() / 10.0;
+        let actual_secs_u64 = elapsed_secs.round().min(capped_timeout as f64) as u64;
+        obj.insert("waited_secs".into(), json!(rounded_1dp));
+        obj.insert("waited_timeout_secs".into(), json!(actual_secs_u64));
+        obj.insert("next_action".into(), json!(next_action));
+        if next_action == "poll_wait" {
+            obj.insert(
+                "wait_advice".into(),
+                json!("Gemini Web is actively running with no error or wall. Keep polling gemini_wait_for_conversation instead of rewriting locally — waiting saves expensive local output tokens."),
+            );
+        } else if next_action == "done" && !fallback.fallback_recommended {
+            obj.insert(
+                "harvest_advice".into(),
+                json!("Task complete. Read artifact_path / drive_artifact.local_path and integrate or patch locally rather than regenerating full code/text from scratch."),
+            );
+        }
+        obj.insert("fallback".into(), serde_json::to_value(fallback).unwrap_or(Value::Null));
+        obj.insert(
+            "progress".into(),
+            json!({
+                "total": total,
+                "terminal": terminal,
+                "live": live,
+                "queued": queued,
+                "deleted": deleted,
+                "kept_active": kept_active,
+                "challenge_required": challenge_ids.len(),
+                "login_required": login_ids.len(),
+                "rate_limited": rate_ids.len(),
+                "failed": failed,
+            }),
+        );
+    }
+}
+
+fn record_or_summary(rec: &ConversationRecord, include_details: bool) -> Value {
+    if include_details {
+        serde_json::to_value(rec).unwrap_or(Value::Null)
+    } else {
+        serde_json::to_value(crate::models::ConversationSummary::from(rec)).unwrap_or(Value::Null)
+    }
+}
+
+fn records_or_summaries(list: &[ConversationRecord], include_details: bool) -> Value {
+    if include_details {
+        serde_json::to_value(list).unwrap_or(Value::Null)
+    } else {
+        let summaries: Vec<crate::models::ConversationSummary> = list
+            .iter()
+            .map(crate::models::ConversationSummary::from)
+            .collect();
+        serde_json::to_value(summaries).unwrap_or(Value::Null)
+    }
 }
 
 fn parse_query_bool(query: &HashMap<String, String>, field: &str) -> Result<Option<bool>> {

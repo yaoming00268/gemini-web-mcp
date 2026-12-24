@@ -48,6 +48,103 @@ pub struct WebViewDriveDownload {
     pub bytes: Vec<u8>,
 }
 
+/// Build a WebView2 plan specifically targeting a non-Docs Google Drive file (`/file/d/<id>`).
+pub fn build_drive_file_download_plan(file_id: &str) -> WebViewDrivePlan {
+    WebViewDrivePlan {
+        origin_page_url: format!("https://drive.google.com/file/d/{file_id}/view"),
+        export_url: format!(
+            "https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+        ),
+        fallback_page_url: None,
+        mime_type: "application/octet-stream".to_string(),
+        export_format: None,
+        ext: "bin".to_string(),
+        file_id: file_id.to_string(),
+    }
+}
+
+/// Returns true when the caller passed a bare Drive file ID rather than a full URL.
+pub fn is_bare_drive_id(input: &str) -> bool {
+    let trimmed = input.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('/')
+        && !trimmed.contains(':')
+        && !trimmed.contains('?')
+}
+
+/// Detect Google Docs/Drive HTTP-200 error, access-denied, or sign-in pages so they
+/// are never persisted as `ok: true` artifacts.
+pub fn is_google_error_page(title: &str, body_sample: &str, content_type: &str) -> bool {
+    let t_low = title.trim().to_ascii_lowercase();
+    let title_orig = title.trim();
+    let ct_low = content_type.to_ascii_lowercase();
+    let sample_low = body_sample.to_ascii_lowercase();
+
+    const ERROR_TITLES_CN: &[&str] = &[
+        "网页未找到",
+        "找不到文件",
+        "无法打开该文件",
+        "无法访问该文件",
+        "需要访问权限",
+        "拒绝访问",
+        "登录 - google 账号",
+    ];
+    if ERROR_TITLES_CN.iter().any(|p| title_orig.contains(p)) {
+        return true;
+    }
+    const ERROR_TITLES_EN: &[&str] = &[
+        "page not found",
+        "file not found",
+        "error 404",
+        "404 not found",
+        "you need access",
+        "access denied",
+        "sorry, unable to open",
+        "sign in - google accounts",
+    ];
+    if ERROR_TITLES_EN.iter().any(|p| t_low.contains(p)) {
+        return true;
+    }
+
+    // For body-level matching, restrict to HTML/text error bodies or short payloads
+    // so legitimate long documents mentioning "Page not found" are never rejected.
+    let is_small = body_sample.len() < 4096;
+    let is_html = ct_low.contains("text/html") || sample_low.contains("<html") || sample_low.contains("<!doctype html");
+    if is_small && (is_html || ct_low.contains("text/plain") || ct_low.is_empty()) {
+        const ERROR_BODY_CN: &[&str] = &[
+            "网页未找到",
+            "找不到您请求的文件",
+            "抱歉，您请求的文件不存在",
+            "无法打开该文件",
+            "请检查地址并重试",
+            "您无权访问",
+            "需要请求访问权限",
+        ];
+        if ERROR_BODY_CN.iter().any(|p| body_sample.contains(p)) {
+            return true;
+        }
+        const ERROR_BODY_EN: &[&str] = &[
+            "sorry, the file you have requested does not exist",
+            "make sure that you have the correct url",
+            "the requested url was not found on this server",
+            "404. that’s an error",
+            "404. that's an error",
+            "you need access",
+            "request access",
+        ];
+        if ERROR_BODY_EN.iter().any(|p| sample_low.contains(p)) {
+            return true;
+        }
+        if is_html
+            && (sample_low.contains("accounts.google.com/servicelogin")
+                || sample_low.contains("accounts.google.com/v3/signin"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure classifier mapping a Google Drive/Docs URL or raw file ID into a same-origin
 /// WebView2 navigation + export fetch plan (zero CORS issues, carries HttpOnly session cookies).
 pub fn build_webview_export_plan(url_or_id: &str, export_format: Option<&str>) -> Result<WebViewDrivePlan> {
@@ -105,15 +202,7 @@ pub fn build_webview_export_plan(url_or_id: &str, export_format: Option<&str>) -
             file_id,
         })
     } else {
-        Ok(WebViewDrivePlan {
-            origin_page_url: format!("https://drive.google.com/file/d/{file_id}/view"),
-            export_url: format!("https://drive.google.com/uc?export=download&id={file_id}"),
-            fallback_page_url: None,
-            mime_type: "application/octet-stream".to_string(),
-            export_format: None,
-            ext: "bin".to_string(),
-            file_id,
-        })
+        Ok(build_drive_file_download_plan(&file_id))
     }
 }
 
@@ -300,6 +389,175 @@ fn sanitize_file_stem(file_id: &str, name: &str) -> String {
     }
 }
 
+/// Result of probing the local `gdrive` CLI for binary presence and credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveProbeStatus {
+    pub installed: bool,
+    pub authenticated: bool,
+    pub version: Option<String>,
+    pub auth_note: Option<String>,
+}
+
+/// Sanitize text extracted from a Google Docs `/mobilebasic` fallback page.
+/// Removes Google Docs private-use-area (PUA) code-block markers (`\u{ec03}`/`\u{ec02}`)
+/// and normalizes bullets/whitespace. When `target_md` is true, PUA code-block markers
+/// are converted into standard triple-backtick fences.
+pub fn sanitize_google_docs_text(raw: &str, target_md: bool) -> String {
+    let normalized = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\u{00a0}', " ")
+        .replace('\u{e907}', "");
+    let mut out = String::with_capacity(normalized.len());
+    let mut in_code = false;
+    for ch in normalized.chars() {
+        match ch {
+            '\u{ec03}' => {
+                if target_md {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("```\n");
+                    in_code = true;
+                }
+            }
+            '\u{ec02}' => {
+                if target_md {
+                    if in_code {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("```\n");
+                        in_code = false;
+                    } else {
+                        out.push('\n');
+                    }
+                }
+            }
+            '\u{f0b7}' => out.push_str("- "),
+            c if ('\u{e000}'..='\u{f8ff}').contains(&c) => {
+                // Drop stray Google Docs private-use glyphs.
+            }
+            c => out.push(c),
+        }
+    }
+    if target_md && in_code {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```\n");
+    }
+    // Collapse 3+ consecutive blank lines outside code blocks while preserving lines.
+    static RE_BLANK: OnceLock<Regex> = OnceLock::new();
+    let re = RE_BLANK.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
+    let collapsed = re.replace_all(&out, "\n\n").trim().to_string();
+    if target_md {
+        normalize_markdown_fences_and_tables(&collapsed)
+    } else {
+        collapsed
+    }
+}
+
+/// Normalize double-wrapped Markdown code fences (` ```\n```rust\n...\n```\n``` `)
+/// and insert missing `| --- |` header separator rows on Markdown tables emitted
+/// by Google Docs exports.
+fn normalize_markdown_fences_and_tables(md: &str) -> String {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
+    let mut i = 0;
+    let mut in_fence = false;
+    let mut prev_was_table_row = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        // Collapse accidental bare ``` wrapper immediately around an inner ```lang fence.
+        if !in_fence && trimmed == "```" {
+            if let Some(next_line) = lines.get(i + 1) {
+                let nt = next_line.trim();
+                if nt.starts_with("```") && nt.len() > 3 {
+                    let mut j = i + 2;
+                    let mut collapsed_outer = false;
+                    while j < lines.len() {
+                        if lines[j].trim() == "```" {
+                            if lines.get(j + 1).is_some_and(|l| l.trim() == "```") {
+                                for inner_line in &lines[(i + 1)..=j] {
+                                    out.push((*inner_line).to_string());
+                                }
+                                i = j + 2;
+                                prev_was_table_row = false;
+                                collapsed_outer = true;
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if collapsed_outer {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            prev_was_table_row = false;
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+
+        if !in_fence && is_markdown_table_row(trimmed) {
+            out.push(line.to_string());
+            if !prev_was_table_row {
+                // Insert separator row if next line is another data row rather than a separator.
+                if let Some(next_line) = lines.get(i + 1) {
+                    let nt = next_line.trim();
+                    if is_markdown_table_row(nt) && !is_markdown_table_separator(nt) {
+                        let cols = trimmed
+                            .trim_matches('|')
+                            .split('|')
+                            .count()
+                            .max(1);
+                        let sep = (0..cols)
+                            .map(|_| "---")
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        out.push(format!("| {sep} |"));
+                    }
+                }
+            }
+            prev_was_table_row = true;
+            i += 1;
+            continue;
+        }
+
+        prev_was_table_row = false;
+        out.push(line.to_string());
+        i += 1;
+    }
+
+    out.join("\n")
+}
+
+fn is_markdown_table_row(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3
+}
+
+fn is_markdown_table_separator(trimmed: &str) -> bool {
+    if !is_markdown_table_row(trimmed) {
+        return false;
+    }
+    trimmed
+        .trim_matches('|')
+        .split('|')
+        .all(|cell| {
+            let c = cell.trim().trim_matches(':');
+            !c.is_empty() && c.chars().all(|ch| ch == '-')
+        })
+}
+
 /// Wrapper around the local `gdrive` CLI (readonly-first policy).
 #[derive(Clone)]
 pub struct DriveCollector {
@@ -391,6 +649,98 @@ impl DriveCollector {
             }
         }
         configured.to_string()
+    }
+
+    /// Probe both binary installation and credential validity (with a bounded 5s timeout).
+    pub fn probe_status(&self) -> DriveProbeStatus {
+        let (installed, version) = self.probe_version();
+        if !installed {
+            return DriveProbeStatus {
+                installed: false,
+                authenticated: false,
+                version,
+                auth_note: Some("gdrive CLI not installed".to_string()),
+            };
+        }
+        let mut cmd = self.build_command(&["readonly", "ls", "--max", "1", "--json"]);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return DriveProbeStatus {
+                    installed: true,
+                    authenticated: false,
+                    version,
+                    auth_note: Some(format!("failed to spawn gdrive auth check: {e}")),
+                };
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_status)) => {
+                    let out = child.wait_with_output();
+                    return match out {
+                        Ok(o) if o.status.success() => DriveProbeStatus {
+                            installed: true,
+                            authenticated: true,
+                            version,
+                            auth_note: None,
+                        },
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            let out_s = String::from_utf8_lossy(&o.stdout);
+                            let detail = if !err.trim().is_empty() {
+                                err.trim().to_string()
+                            } else {
+                                out_s.trim().to_string()
+                            };
+                            let truncated: String = detail.chars().take(180).collect();
+                            DriveProbeStatus {
+                                installed: true,
+                                authenticated: false,
+                                version,
+                                auth_note: Some(if truncated.is_empty() {
+                                    format!("gdrive exited with {:?}", o.status.code())
+                                } else {
+                                    truncated
+                                }),
+                            }
+                        }
+                        Err(e) => DriveProbeStatus {
+                            installed: true,
+                            authenticated: false,
+                            version,
+                            auth_note: Some(format!("failed reading gdrive auth check: {e}")),
+                        },
+                    };
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return DriveProbeStatus {
+                            installed: true,
+                            authenticated: false,
+                            version,
+                            auth_note: Some("gdrive auth check timed out (5s)".to_string()),
+                        };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return DriveProbeStatus {
+                        installed: true,
+                        authenticated: false,
+                        version,
+                        auth_note: Some(format!("gdrive wait error: {e}")),
+                    };
+                }
+            }
+        }
     }
 
     pub fn probe_version(&self) -> (bool, Option<String>) {
@@ -830,4 +1180,96 @@ fn normalize_drive_candidate(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Bundle readable text/source files in `dir` into a single Markdown attachment
+/// (directory tree + fenced source blocks), skipping build/VCS dirs and enforcing `max_bytes`.
+pub fn pack_dir_to_markdown(dir: &Path, out_path: &Path, max_bytes: usize) -> Result<(usize, usize, bool)> {
+    let cap = max_bytes.clamp(1024, MAX_ATTACHMENT_BYTES);
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_packable_files(dir, &mut files)?;
+    files.sort();
+
+    let mut out = String::from("# Packed Repository Context\n\n## File Tree\n\n");
+    for f in &files {
+        if let Ok(rel) = f.strip_prefix(dir) {
+            out.push_str(&format!("- `{}`\n", rel.to_string_lossy().replace('\\', "/")));
+        }
+    }
+    out.push_str("\n## Files\n\n");
+
+    let mut packed_count = 0usize;
+    let mut truncated = false;
+    for f in &files {
+        let rel = f
+            .strip_prefix(dir)
+            .unwrap_or(f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = match fs::read(f) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let lang = f
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let fence = if text.contains("```") { "````" } else { "```" };
+        let section = format!("### `{rel}`\n\n{fence}{lang}\n{text}\n{fence}\n\n");
+        if out.len() + section.len() > cap {
+            truncated = true;
+            break;
+        }
+        out.push_str(&section);
+        packed_count += 1;
+    }
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_path, out.as_bytes())
+        .with_context(|| format!("write packed context bundle {}", out_path.display()))?;
+    Ok((packed_count, out.len(), truncated))
+}
+
+fn collect_packable_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            if matches!(
+                name.as_str(),
+                ".git" | "target" | "node_modules" | "__pycache__" | "dist" | "build" | ".venv" | "venv"
+            ) {
+                continue;
+            }
+            collect_packable_files(&path, out)?;
+        } else if ft.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "go" | "java" | "kt"
+                    | "cs" | "c" | "h" | "cpp" | "hpp" | "toml" | "json" | "yaml" | "yml"
+                    | "md" | "txt" | "ps1" | "sh" | "sql" | "html" | "css"
+            ) && !matches!(name.as_str(), "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml")
+            {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
 }
