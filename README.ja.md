@@ -11,10 +11,11 @@
 1. **Gemini Web タスクモード・モデル選択・高速ペースト入力**
    - `typing.rs`: デフォルト `paste`（ベジェ移動 + `ClipboardEvent('paste')` 送信、約 1 秒）を採用しつつ、任意の `natural` / `fast` / `careful` 入力リズム（IME 分割・誤打鍵修正）も利用可能。
    - `humanizer.rs`: コードブロック・インラインコード・URL を保持したままプロンプトを自然化する `none` / `light` / `natural` モード。
-   - `model` 指定（フロントエンド/UI/SVG 向けの `neon`、バックエンド/Rust/システム向けの `helium`）および `task`（「对话 | 任务」トグル、サイドバー `/agent` とは独立）・`agent`・`deep_research`・`canvas`・`thinking`・`pro`・`flash`・`fast`・`default` の自動切替に対応。
+   - 上位モデル優先の `model` ルーティング（デフォルト `auto_high`：フロントエンド/UI/SVG は `neon` → `Neon High`/`氖 高`、バックエンド/Rust/システムは `helium` → `Helium High`/`氦 高`、汎用は `highest`、`auto` は現行モデル維持）および `task`（「对话 | 任务」トグル、サイドバー `/agent` とは独立）・`agent`・`deep_research`・`canvas`・`thinking`・`pro`・`flash`・`fast`・`default` の自動切替に対応。
+   - **Gemini Web スキル（`@skill_name`）＆カスタム Web MCP**：`skills: [...]` による非破壊メンション呼び出し、`gemini_list_skills` / `gemini_create_skill`（`?skillEditor` またはアップロード）/ `gemini_delete_skill`、カスタム HTTPS MCP アプリ管理（`gemini_list_web_mcps` / `gemini_add_web_mcp` / `gemini_remove_web_mcp`、シークレットはログ・応答に非出力）、および `gemini_probe_dom(url=...)` に対応。
    - 出力取得は通常の表示 DOM（コードフェンス復元）と正規の Google Drive エクスポートのみを使用します。
 2. **並列 DAG 実行 & クラッシュ防止のクリーンアップ**
-   - `depends_on` 依存関係（循環検出・上流出力注入対応）と同時実行スロット制限（デフォルト `3`、範囲 `1–8`、起動ジッター付き）。
+   - `depends_on` 依存関係（循環検出・上流出力注入対応）と同時実行スロット制限（デフォルト `6`、範囲 `1–12`、起動ジッター付き）。
    - **削除前の永続保存**: 成果物をローカル保存し SHA-256 を検証してからリモート会話を削除します。
    - **会話ごとの保持方針はエージェントが決定**: `keep_context: false`（デフォルト）は回収後に即削除してブラウザ肥大化を防ぎ、`keep_context: true` はライブ `gemini_url` を残して `gemini_send_followup` で継続できます。`gemini_set_context_policy` / `gemini_delete_conversation` でいつでも変更可能です。
 3. **組み込み Edge WebView2 ブラウザ（デフォルトはヘッドレス常駐）**
@@ -27,7 +28,7 @@
    - ローカルファイル（`--attach`）、画像（`--image`）、WebView2 経由で取得した Drive ファイル（`--drive-file`）、Drive リンク（`--drive-link`）に対応。まず `ClipboardEvent('paste')` を試し、未反映時は `DragEvent('drop')` → `<input type="file">` の順で自動フォールバックします。
    - Gemini の応答内の任意の位置にある Google Drive / Docs リンク（素の URL、空白なしの CJK 文中、Markdown リンク、`<a href>`、`google.com/url?q=` リダイレクト、open shadow DOM）を抽出し、エクスポート不可のフォルダリンクは自動スキップします。
    - `drive.rs` はローカルの `gdrive` CLI（読み取り専用優先、`empty-trash` 不使用）をラップし、グローバル/TUN プロキシなしで子プロセスにのみ `drive.proxy` を注入可能。明示的な Drive/Docs URL・ID は組み込み WebView2 セッションから直接エクスポート（`fetch_drive_via_webview`）することもできます。
-   - `gemini_health`、`gemini_list_conversations`（デフォルト `limit=20`）および主要更新系エンドポイントは**デフォルトで要約のみ**返却し、`wait` は最大 **55s** で実測 `waited_secs`・`timeout_cap_secs`・`next_action`・`fallback` を返します。
+   - `gemini_health`、`gemini_list_conversations`（デフォルト `limit=20`）および主要更新系エンドポイントは**デフォルトで要約のみ**返却し、`wait` はデフォルト **240s**（既定上限 **300s**、最大 **600s**）で完了時に即座に返却、`progressToken` 指定時は MCP `notifications/progress` を送信し、実測 `waited_secs`・`timeout_cap_secs`・`next_action`・`fallback` を返します。
    - 性能・メモリ最適化: 非表示 WebView2 タブの GPU 描画停止（`put_IsVisible(false)`）、非表示時のコンソール JSON 配信停止、`__drive__` タブの回収後自動クローズ、`state.json` のコンパクト JSON 化と変更時のみ保存、適応的ポーリング間隔、ターン別成果物（`<conv_id>_t<N>.md`）、非 Docs `/file/d/` の WebView2 ネイティブダウンロードとエラーページ検出に対応。
 
 ## インストール方法

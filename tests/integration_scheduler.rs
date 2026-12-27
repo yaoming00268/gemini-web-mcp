@@ -24,6 +24,7 @@ fn spec(id: &str, prompt: &str, keep: bool, deps: Vec<&str>) -> SubtaskSpec {
         prompt: prompt.into(),
         task_mode: Some("task".into()),
         model: None,
+        skills: Vec::new(),
         keep_context: Some(keep),
         auto_delete_on_collect: None,
         humanize_mode: None,
@@ -87,7 +88,7 @@ fn parallel_dag_harvest_and_agent_delete_policy() {
 
     // Follow-up works inside the kept conversation reusing its context.
     let after_fu = sched
-        .enqueue_followup(&r_keep.conv_id, "Expand point 2".into(), None, Some(true), None, None, None, Vec::new())
+        .enqueue_followup(&r_keep.conv_id, "Expand point 2".into(), None, Some(true), None, None, None, Vec::new(), Vec::new())
         .unwrap();
     let fu_done = sched.wait_for_conversation(&after_fu.conv_id, 10).unwrap();
     assert_eq!(fu_done.state, ConversationState::KeptActive);
@@ -95,7 +96,7 @@ fn parallel_dag_harvest_and_agent_delete_policy() {
 
     // Follow-up on an already deleted conversation must fail cleanly.
     assert!(sched
-        .enqueue_followup(&r_del.conv_id, "Should fail".into(), None, None, None, None, None, Vec::new())
+        .enqueue_followup(&r_del.conv_id, "Should fail".into(), None, None, None, None, None, Vec::new(), Vec::new())
         .is_err());
 
     // Agent explicitly flips policy & deletes the kept chat.

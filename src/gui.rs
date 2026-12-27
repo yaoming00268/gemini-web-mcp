@@ -232,13 +232,51 @@ struct PendingDriveDownload {
 struct TabCloseGuard<'a> {
     driver: &'a WryDriverHandle,
     tab_id: &'a str,
+    armed: bool,
+}
+
+impl<'a> TabCloseGuard<'a> {
+    fn new(driver: &'a WryDriverHandle, tab_id: &'a str) -> Self {
+        Self {
+            driver,
+            tab_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for TabCloseGuard<'_> {
     fn drop(&mut self) {
-        // Reclaim heavy Docs/Drive renderer process memory once collection finishes.
-        let _ = self.driver.close_tab(self.tab_id);
+        if self.armed {
+            // Reclaim heavy Docs/Drive/Customize renderer process memory once the operation finishes.
+            let _ = self.driver.close_tab(self.tab_id);
+        }
     }
+}
+
+fn validate_gemini_url(url_s: &str) -> Result<String> {
+    let trimmed = url_s.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| anyhow::anyhow!("invalid URL '{trimmed}': {e}"))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("URL must use https:// (got '{}')", parsed.scheme());
+    }
+    if parsed.host_str() != Some("gemini.google.com") {
+        anyhow::bail!("URL must stay on host gemini.google.com");
+    }
+    Ok(parsed.to_string())
+}
+
+fn validate_https_url(url_s: &str) -> Result<String> {
+    let trimmed = url_s.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| anyhow::anyhow!("invalid server_url '{trimmed}': {e}"))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        anyhow::bail!("server_url must be a valid https:// URL");
+    }
+    Ok(parsed.to_string())
 }
 
 enum GuiEvent {
@@ -276,6 +314,7 @@ struct WryDriverHandle {
     proxy: EventLoopProxy<GuiEvent>,
     drive_dl_slot: Arc<parking_lot::Mutex<Option<PendingDriveDownload>>>,
     drive_op_lock: Arc<parking_lot::Mutex<()>>,
+    customize_op_lock: Arc<parking_lot::Mutex<()>>,
     data_dir: PathBuf,
 }
 
@@ -901,10 +940,7 @@ impl BrowserDriver for WryDriverHandle {
         let _op_guard = self.drive_op_lock.lock();
         let tab_id = "__drive__";
         // Reclaim heavy Docs/Drive renderer process memory on exit.
-        let _close_guard = TabCloseGuard {
-            driver: self,
-            tab_id,
-        };
+        let _close_guard = TabCloseGuard::new(self, tab_id);
         let plan = build_webview_export_plan(url_or_id, export_format)?;
         match self.fetch_drive_with_plan(tab_id, &plan) {
             Ok(dl) => Ok(dl),
@@ -1009,6 +1045,552 @@ impl BrowserDriver for WryDriverHandle {
         }
         anyhow::bail!("failed to attach '{filename}': {last_err}")
     }
+
+    fn invoke_skill(
+        &self,
+        conv_id: &str,
+        overrides: &SelectorOverrides,
+        skill_name: &str,
+    ) -> Result<crate::models::SkillInvokeResult> {
+        let clean = skill_name.trim().trim_start_matches('@').trim();
+        if clean.is_empty() {
+            anyhow::bail!("skill name cannot be empty");
+        }
+        let typed = self.eval_json(conv_id, bridge_js::js_type_skill_mention(overrides, clean))?;
+        if !typed.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let err = typed
+                .get("error")
+                .and_then(|x| x.as_str())
+                .unwrap_or("failed to type @skill mention");
+            return Ok(crate::models::SkillInvokeResult {
+                skill: clean.to_string(),
+                applied: false,
+                method: "inline_text".to_string(),
+                matched_label: None,
+                note: Some(err.to_string()),
+            });
+        }
+        let mut last_avail = Vec::new();
+        for attempt in 0..4 {
+            thread::sleep(Duration::from_millis(if attempt == 0 { 550 } else { 350 }));
+            let picked = self.eval_json(conv_id, bridge_js::js_pick_skill_mention(overrides, clean))?;
+            if picked.get("matched").and_then(|x| x.as_bool()).unwrap_or(false) {
+                let matched_label = picked
+                    .get("matched_label")
+                    .and_then(|x| x.as_str())
+                    .map(String::from);
+                thread::sleep(Duration::from_millis(250));
+                return Ok(crate::models::SkillInvokeResult {
+                    skill: clean.to_string(),
+                    applied: true,
+                    method: "mention_chip".to_string(),
+                    matched_label,
+                    note: Some("selected @skill mention from autocomplete menu".to_string()),
+                });
+            }
+            if let Some(arr) = picked.get("available").and_then(|x| x.as_array()) {
+                last_avail = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+            }
+        }
+        // Keep @skill inline with a trailing space when popup didn't match so the prompt still reads naturally.
+        let _ = self.eval_json(conv_id, bridge_js::js_append_composer_separator(overrides));
+        let note = if last_avail.is_empty() {
+            "no @mention popup detected; kept @skill inline as text".to_string()
+        } else {
+            format!(
+                "no exact match in @mention popup; kept inline (available={})",
+                last_avail.join(", ")
+            )
+        };
+        Ok(crate::models::SkillInvokeResult {
+            skill: clean.to_string(),
+            applied: false,
+            method: "inline_text".to_string(),
+            matched_label: None,
+            note: Some(note),
+        })
+    }
+
+    fn append_composer_separator(&self, conv_id: &str, overrides: &SelectorOverrides) -> Result<()> {
+        let _ = self.eval_json(conv_id, bridge_js::js_append_composer_separator(overrides))?;
+        Ok(())
+    }
+
+    fn list_skills(
+        &self,
+        query: Option<&str>,
+        installed_only: bool,
+    ) -> Result<Vec<crate::models::GeminiWebSkill>> {
+        let _op_guard = self.customize_op_lock.lock();
+        let tab_id = "__customize__";
+        let _close_guard = TabCloseGuard::new(self, tab_id);
+        let url = "https://gemini.google.com/customize/skills";
+        self.ensure_tab(tab_id, url)?;
+        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+            conv_id: tab_id.to_string(),
+            url: url.to_string(),
+        });
+        thread::sleep(Duration::from_millis(2200));
+
+        let mut last_val = serde_json::json!({});
+        for _ in 0..8 {
+            let v = self.eval_json(tab_id, bridge_js::js_list_skills(query, installed_only))?;
+            if v.get("login_wall").and_then(|x| x.as_bool()).unwrap_or(false) {
+                anyhow::bail!("Google sign-in required on /customize/skills");
+            }
+            if v.get("challenge_wall").and_then(|x| x.as_bool()).unwrap_or(false) {
+                anyhow::bail!("verification challenge detected on /customize/skills");
+            }
+            let count = v
+                .get("skills")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let create_found = v
+                .get("create_button_found")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            last_val = v;
+            if count > 0 || create_found {
+                break;
+            }
+            thread::sleep(Duration::from_millis(750));
+        }
+        let skills: Vec<crate::models::GeminiWebSkill> = serde_json::from_value(
+            last_val
+                .get("skills")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([])),
+        )
+        .unwrap_or_default();
+        Ok(skills)
+    }
+
+    fn create_skill(
+        &self,
+        req: &crate::models::CreateSkillRequest,
+    ) -> Result<crate::models::CreateSkillResult> {
+        let name = req.name.trim();
+        if name.is_empty() {
+            anyhow::bail!("skill name cannot be empty");
+        }
+        let editor_url = match req.editor_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(u) => validate_gemini_url(u)?,
+            None => "https://gemini.google.com/customize/skills?skillEditor".to_string(),
+        };
+        let upload_mode = req.upload_path.is_some();
+
+        let _op_guard = self.customize_op_lock.lock();
+        let tab_id = "__customize__";
+        let mut close_guard = TabCloseGuard::new(self, tab_id);
+        self.ensure_tab(tab_id, &editor_url)?;
+        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+            conv_id: tab_id.to_string(),
+            url: editor_url.clone(),
+        });
+        thread::sleep(Duration::from_millis(2400));
+
+        // Detect whether editor form opened directly from ?skillEditor; if not, fall back to /customize/skills -> 创建 -> 手动创建/上传.
+        let mut opened = false;
+        for _ in 0..4 {
+            let st = self.eval_json(tab_id, bridge_js::js_open_manual_skill_editor(upload_mode))?;
+            if st.get("login_wall").and_then(|x| x.as_bool()).unwrap_or(false) {
+                anyhow::bail!("Google sign-in required to create skill");
+            }
+            if st.get("challenge_wall").and_then(|x| x.as_bool()).unwrap_or(false) {
+                anyhow::bail!("verification challenge required on skill editor");
+            }
+            if st.get("already_open").and_then(|x| x.as_bool()).unwrap_or(false) {
+                opened = true;
+                break;
+            }
+            if st.get("menu_opened").and_then(|x| x.as_bool()).unwrap_or(false) {
+                thread::sleep(Duration::from_millis(450));
+                let pick = self.eval_json(tab_id, bridge_js::js_click_skill_create_menu_item(upload_mode))?;
+                if pick.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    thread::sleep(Duration::from_millis(1200));
+                    opened = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(750));
+        }
+
+        if !opened {
+            let list_url = "https://gemini.google.com/customize/skills";
+            let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+                conv_id: tab_id.to_string(),
+                url: list_url.to_string(),
+            });
+            thread::sleep(Duration::from_millis(2200));
+            let st = self.eval_json(tab_id, bridge_js::js_open_manual_skill_editor(upload_mode))?;
+            if st.get("menu_opened").and_then(|x| x.as_bool()).unwrap_or(false) {
+                thread::sleep(Duration::from_millis(450));
+                let _ = self.eval_json(tab_id, bridge_js::js_click_skill_create_menu_item(upload_mode))?;
+                thread::sleep(Duration::from_millis(1400));
+            }
+        }
+
+        let mut fields_found = Vec::new();
+        let mut available_buttons = Vec::new();
+        let applied;
+
+        if let Some(ref upath) = req.upload_path {
+            let bytes = std::fs::read(upath)?;
+            let b64 = encode_base64(&bytes);
+            let fname = upath
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("SKILL.md");
+            let mime = crate::drive::infer_mime_type(fname);
+            let res = self.eval_json(tab_id, bridge_js::js_upload_skill_file(fname, mime, &b64))?;
+            applied = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            if applied {
+                fields_found.push("file_input".to_string());
+                thread::sleep(Duration::from_millis(1000));
+            }
+        } else {
+            let fill = self.eval_json(
+                tab_id,
+                bridge_js::js_fill_skill_editor(
+                    name,
+                    req.description.as_deref(),
+                    req.instructions.as_deref(),
+                ),
+            )?;
+            applied = fill.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Some(arr) = fill.get("fields_found").and_then(|x| x.as_array()) {
+                fields_found = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
+            if let Some(arr) = fill.get("available_buttons").and_then(|x| x.as_array()) {
+                available_buttons = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
+        }
+
+        let mut saved = false;
+        let mut verified = false;
+        let note;
+        if req.save && applied {
+            thread::sleep(Duration::from_millis(300));
+            let sv = self.eval_json(tab_id, bridge_js::js_click_skill_save())?;
+            saved = sv.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false);
+            if let Some(arr) = sv.get("available_buttons").and_then(|x| x.as_array()) {
+                available_buttons = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
+            if saved {
+                thread::sleep(Duration::from_millis(2400));
+                let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+                    conv_id: tab_id.to_string(),
+                    url: "https://gemini.google.com/customize/skills".to_string(),
+                });
+                thread::sleep(Duration::from_millis(1800));
+                if let Ok(chk) = self.eval_json(tab_id, bridge_js::js_list_skills(Some(name), false)) {
+                    verified = chk
+                        .get("skills")
+                        .and_then(|x| x.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                }
+                note = if verified {
+                    "Skill created and verified on /customize/skills".to_string()
+                } else {
+                    "Clicked Save; skill not yet visible in list (check Customize -> Skills)".to_string()
+                };
+            } else {
+                note = "Filled skill editor but Save button was not clickable or not found".to_string();
+            }
+        } else if !req.save {
+            close_guard.disarm();
+            let _ = self.set_window_visible(true);
+            let _ = self.focus_tab(tab_id);
+            note = "Skill editor opened and pre-filled for manual review/save".to_string();
+        } else {
+            note = "Could not locate skill editor fields on page".to_string();
+        }
+
+        Ok(crate::models::CreateSkillResult {
+            ok: applied && (!req.save || saved),
+            applied,
+            saved,
+            verified_in_list: verified,
+            name: name.to_string(),
+            url: editor_url,
+            editor_fields_found: fields_found,
+            available_buttons,
+            diagnostic_note: note,
+        })
+    }
+
+    fn delete_skill(&self, name: &str) -> Result<serde_json::Value> {
+        let target = name.trim();
+        if target.is_empty() {
+            anyhow::bail!("skill name cannot be empty");
+        }
+        let _op_guard = self.customize_op_lock.lock();
+        let tab_id = "__customize__";
+        let _close_guard = TabCloseGuard::new(self, tab_id);
+        let url = "https://gemini.google.com/customize/skills";
+        self.ensure_tab(tab_id, url)?;
+        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+            conv_id: tab_id.to_string(),
+            url: url.to_string(),
+        });
+        thread::sleep(Duration::from_millis(2200));
+        let opened = self.eval_json(tab_id, bridge_js::js_delete_skill_open_menu(target))?;
+        if !opened.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "name": target,
+                "removed": false,
+                "error": opened.get("error").cloned().unwrap_or(serde_json::json!("menu not opened"))
+            }));
+        }
+        thread::sleep(Duration::from_millis(350));
+        let c1 = self.eval_json(tab_id, bridge_js::js_delete_skill_confirm())?;
+        let mut clicked = c1.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false);
+        if clicked {
+            thread::sleep(Duration::from_millis(500));
+            // Confirm secondary modal dialog if present.
+            let _ = self.eval_json(tab_id, bridge_js::js_delete_skill_confirm());
+            thread::sleep(Duration::from_millis(1200));
+        }
+        let still_there = self
+            .eval_json(tab_id, bridge_js::js_list_skills(Some(target), false))
+            .ok()
+            .and_then(|v| {
+                v.get("skills")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().any(|s| s.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(target))))
+            })
+            .unwrap_or(false);
+        clicked = clicked && !still_there;
+        Ok(serde_json::json!({
+            "ok": clicked,
+            "name": target,
+            "removed": !still_there,
+            "diagnostic_note": if clicked { "skill deleted and verified absent" } else { "delete action did not remove skill" }
+        }))
+    }
+
+    fn list_web_mcps(&self, apps_url: Option<&str>) -> Result<serde_json::Value> {
+        let url = match apps_url.filter(|s| !s.trim().is_empty()) {
+            Some(u) => validate_gemini_url(u)?,
+            None => "https://gemini.google.com/customize/connectors".to_string(),
+        };
+        let _op_guard = self.customize_op_lock.lock();
+        let tab_id = "__customize__";
+        let _close_guard = TabCloseGuard::new(self, tab_id);
+        self.ensure_tab(tab_id, &url)?;
+        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+            conv_id: tab_id.to_string(),
+            url: url.clone(),
+        });
+        thread::sleep(Duration::from_millis(2400));
+
+        let mut res = self.eval_json(tab_id, bridge_js::js_list_web_mcps())?;
+        let app_count = res
+            .get("apps")
+            .and_then(|x| x.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let custom_avail = res
+            .get("custom_add_available")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if app_count == 0 && !custom_avail {
+            // Fallback: open /customize/skills and click the "关联应用" tab.
+            let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+                conv_id: tab_id.to_string(),
+                url: "https://gemini.google.com/customize/skills".to_string(),
+            });
+            thread::sleep(Duration::from_millis(2200));
+            let tab_click = self.eval_json(tab_id, bridge_js::js_click_connected_apps_tab())?;
+            if tab_click.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false) {
+                thread::sleep(Duration::from_millis(1800));
+                res = self.eval_json(tab_id, bridge_js::js_list_web_mcps())?;
+            }
+        }
+        Ok(res)
+    }
+
+    fn add_web_mcp(
+        &self,
+        req: &crate::models::AddWebMcpRequest,
+    ) -> Result<crate::models::AddWebMcpResult> {
+        let server_url = validate_https_url(&req.server_url)?;
+        let apps_url = match req.apps_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(u) => validate_gemini_url(u)?,
+            None => "https://gemini.google.com/customize/connectors".to_string(),
+        };
+        let _op_guard = self.customize_op_lock.lock();
+        let tab_id = "__customize__";
+        let mut close_guard = TabCloseGuard::new(self, tab_id);
+        self.ensure_tab(tab_id, &apps_url)?;
+        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+            conv_id: tab_id.to_string(),
+            url: apps_url.clone(),
+        });
+        thread::sleep(Duration::from_millis(2400));
+
+        let mut open_res = self.eval_json(tab_id, bridge_js::js_open_add_web_mcp_dialog())?;
+        if !open_res.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+                conv_id: tab_id.to_string(),
+                url: "https://gemini.google.com/customize/skills".to_string(),
+            });
+            thread::sleep(Duration::from_millis(2200));
+            let tab_click = self.eval_json(tab_id, bridge_js::js_click_connected_apps_tab())?;
+            if tab_click.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false) {
+                thread::sleep(Duration::from_millis(1800));
+                open_res = self.eval_json(tab_id, bridge_js::js_open_add_web_mcp_dialog())?;
+            }
+        }
+        if !open_res.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let avail: Vec<String> = open_res
+                .get("available_buttons")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            return Ok(crate::models::AddWebMcpResult {
+                ok: false,
+                applied: false,
+                oauth_required: false,
+                url: apps_url,
+                matched_fields: Vec::new(),
+                available_buttons: avail,
+                diagnostic_note: "Custom MCP add button not found on Connected Apps page (requires personal account with Custom Apps / MCP rollout)".to_string(),
+            });
+        }
+
+        thread::sleep(Duration::from_millis(900));
+        let fill = self.eval_json(
+            tab_id,
+            bridge_js::js_fill_add_web_mcp_form(
+                &server_url,
+                req.name.as_deref(),
+                req.description.as_deref(),
+                req.client_id.as_deref(),
+                req.client_secret.as_deref(),
+                req.bearer_token.as_deref(),
+            ),
+        )?;
+        let ok = fill.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+        let applied = fill.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
+        let matched_fields: Vec<String> = fill
+            .get("matched_fields")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let available_buttons: Vec<String> = fill
+            .get("available_buttons")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+
+        let mut oauth_required = false;
+        let mut cur_url = fill
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or(&apps_url)
+            .to_string();
+        if applied {
+            thread::sleep(Duration::from_millis(2000));
+            if let Ok(chk) = self.eval_json(tab_id, "JSON.stringify({ url: String(location.href || ''), txt: (document.body ? document.body.innerText : '').slice(0, 1000) })".to_string()) {
+                if let Some(u) = chk.get("url").and_then(|x| x.as_str()) {
+                    cur_url = u.to_string();
+                }
+                let txt = chk.get("txt").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                if !cur_url.starts_with("https://gemini.google.com/")
+                    || txt.contains("authorize")
+                    || txt.contains("approve")
+                    || txt.contains("oauth")
+                    || txt.contains("授权")
+                    || txt.contains("允许访问")
+                {
+                    oauth_required = true;
+                }
+            }
+        }
+        if (oauth_required || !applied) && req.open_for_oauth {
+            close_guard.disarm();
+            let _ = self.set_window_visible(true);
+            let _ = self.focus_tab(tab_id);
+        }
+        let note = if oauth_required {
+            "Submitted custom MCP URL; browser tab focused for user OAuth/consent approval".to_string()
+        } else {
+            fill.get("diagnostic_note")
+                .and_then(|x| x.as_str())
+                .unwrap_or("completed custom MCP form attempt")
+                .to_string()
+        };
+        Ok(crate::models::AddWebMcpResult {
+            ok,
+            applied,
+            oauth_required,
+            url: cur_url,
+            matched_fields,
+            available_buttons,
+            diagnostic_note: note,
+        })
+    }
+
+    fn remove_web_mcp(&self, name: &str, apps_url: Option<&str>) -> Result<serde_json::Value> {
+        let target = name.trim();
+        if target.is_empty() {
+            anyhow::bail!("app name cannot be empty");
+        }
+        let url = match apps_url.filter(|s| !s.trim().is_empty()) {
+            Some(u) => validate_gemini_url(u)?,
+            None => "https://gemini.google.com/customize/connectors".to_string(),
+        };
+        let _op_guard = self.customize_op_lock.lock();
+        let tab_id = "__customize__";
+        let _close_guard = TabCloseGuard::new(self, tab_id);
+        self.ensure_tab(tab_id, &url)?;
+        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+            conv_id: tab_id.to_string(),
+            url,
+        });
+        thread::sleep(Duration::from_millis(2200));
+        let opened = self.eval_json(tab_id, bridge_js::js_remove_web_mcp(target))?;
+        if !opened.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "name": target,
+                "removed": false,
+                "error": opened.get("error").cloned().unwrap_or(serde_json::json!("MCP card not found"))
+            }));
+        }
+        thread::sleep(Duration::from_millis(400));
+        let conf = self.eval_json(tab_id, bridge_js::js_delete_skill_confirm())?;
+        let clicked = conf.get("clicked").and_then(|x| x.as_bool()).unwrap_or(false);
+        Ok(serde_json::json!({
+            "ok": clicked,
+            "name": target,
+            "removed": clicked
+        }))
+    }
+
+    fn probe_url(
+        &self,
+        url: &str,
+        overrides: &SelectorOverrides,
+    ) -> Result<DomProbeResult> {
+        let valid_url = validate_gemini_url(url)?;
+        let _op_guard = self.customize_op_lock.lock();
+        let tab_id = "__probe__";
+        let _close_guard = TabCloseGuard::new(self, tab_id);
+        self.ensure_tab(tab_id, &valid_url)?;
+        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
+            conv_id: tab_id.to_string(),
+            url: valid_url,
+        });
+        thread::sleep(Duration::from_millis(2200));
+        self.probe(tab_id, overrides, None)
+    }
 }
 
 /// Procedurally rasterize a crisp SDF vector diamond-star + orbital ring icon (64x64 RGBA).
@@ -1099,10 +1681,12 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
 
     let drive_dl_slot = Arc::new(parking_lot::Mutex::new(None));
     let drive_op_lock = Arc::new(parking_lot::Mutex::new(()));
+    let customize_op_lock = Arc::new(parking_lot::Mutex::new(()));
     let driver: Arc<dyn BrowserDriver> = Arc::new(WryDriverHandle {
         proxy: proxy.clone(),
         drive_dl_slot: drive_dl_slot.clone(),
         drive_op_lock,
+        customize_op_lock,
         data_dir: cfg.data_dir.clone(),
     });
     let scheduler = Scheduler::new(store.clone(), driver);
@@ -1616,7 +2200,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                         "followup" => {
                             let cid = msg.get("conv_id").and_then(|x| x.as_str()).unwrap_or("");
                             let prompt = msg.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
-                            match scheduler.enqueue_followup(cid, prompt.to_string(), None, Some(true), None, None, None, Vec::new()) {
+                            match scheduler.enqueue_followup(cid, prompt.to_string(), None, Some(true), None, None, None, Vec::new(), Vec::new()) {
                                 Ok(_) => {
                                     let lit = serde_json::to_string("追问已发送/排队").unwrap_or_default();
                                     let _ = console_wv.evaluate_script(&format!("window.__gwmToast && window.__gwmToast({lit});"));

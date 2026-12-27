@@ -79,10 +79,10 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     assert_eq!(init["result"]["serverInfo"]["name"], "gemini-web-mcp");
     assert!(rpc(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
 
-    // tools/list returns all 17 tools
+    // tools/list returns all 23 tools (17 original + 6 skills/web-mcp tools)
     let tools = rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
     let tool_arr = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tool_arr.len(), 17);
+    assert_eq!(tool_arr.len(), 23);
 
     // Submit large CJK subtask with keep_context=true and wait=true
     let submit = rpc(json!({
@@ -247,21 +247,34 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     assert_eq!(hdata["login_required_conversations"], 0);
     assert_eq!(hdata["rate_limited_conversations"], 0);
 
-    // Wait caps timeout_secs at MAX_SYNC_WAIT_SECS (55s) and attaches progress/fallback/next_action.
+    // Wait allows 240s un-capped and caps >MAX_SYNC_WAIT_SECS (300s).
+    let wait_240 = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3180,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_wait_for_conversation",
+            "arguments": { "conv_id": conv_id, "timeout_secs": 240 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(wait_240["result"]["structuredContent"]["wait_capped"], false);
+    assert_eq!(wait_240["result"]["structuredContent"]["timeout_cap_secs"], 240);
+
     let wait_resp = rpc(json!({
         "jsonrpc": "2.0",
         "id": 318,
         "method": "tools/call",
         "params": {
             "name": "gemini_wait_for_conversation",
-            "arguments": { "conv_id": conv_id, "timeout_secs": 180 }
+            "arguments": { "conv_id": conv_id, "timeout_secs": 999 }
         }
     }))
     .unwrap();
     assert_eq!(wait_resp["result"]["isError"], false);
     let w = &wait_resp["result"]["structuredContent"];
     assert_eq!(w["wait_capped"], true);
-    assert_eq!(w["timeout_cap_secs"], 55);
+    assert_eq!(w["timeout_cap_secs"], 300);
     assert!(w["waited_timeout_secs"].as_u64().unwrap() < 10);
     assert!(w["waited_secs"].as_f64().is_some());
     assert_eq!(w["completed"], true);
@@ -272,6 +285,147 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     assert!(w["data"].get("turns").is_none(), "wait must return compact summary by default");
     assert!(w["data"].get("latest_response").is_none(), "wait must omit latest_response by default");
     assert!(w["data"].get("raw_prompt").is_none(), "wait must omit raw_prompt by default");
+
+    // Skills CRUD + @skill invocation + Custom Web MCP + probe_url end-to-end checks.
+    let bad_skill = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3200,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_create_skill",
+            "arguments": { "name": "evil", "editor_url": "https://example.com/evil" }
+        }
+    }))
+    .unwrap();
+    assert_eq!(bad_skill["result"]["isError"], true);
+
+    let created_skill = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3201,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_create_skill",
+            "arguments": {
+                "name": "clean-coder",
+                "description": "Write clean Rust code",
+                "instructions": "Prefer idiomatic Rust"
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(created_skill["result"]["isError"], false);
+    assert_eq!(created_skill["result"]["structuredContent"]["data"]["verified_in_list"], true);
+
+    let listed_skills = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3202,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_list_skills",
+            "arguments": { "query": "clean", "installed_only": true }
+        }
+    }))
+    .unwrap();
+    assert_eq!(listed_skills["result"]["structuredContent"]["count"], 1);
+
+    let skill_submit = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3203,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_submit_subtask",
+            "arguments": {
+                "prompt": "写一个简短的 Rust 函数",
+                "skills": ["@clean-coder", "clean-coder", "技巧"],
+                "drive_output": "off",
+                "wait": true
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(skill_submit["result"]["isError"], false);
+    let skill_res = skill_submit["result"]["structuredContent"]["data"]["skill_results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(skill_res.len(), 2, "duplicate skill names should be deduplicated");
+    assert_eq!(skill_res[0]["applied"], true);
+    assert_eq!(skill_res[0]["method"], "mention_chip");
+    assert_eq!(skill_res[1]["applied"], false);
+    assert_eq!(skill_res[1]["method"], "inline_text");
+
+    let del_skill = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3204,
+        "method": "tools/call",
+        "params": { "name": "gemini_delete_skill", "arguments": { "name": "clean-coder" } }
+    }))
+    .unwrap();
+    assert_eq!(del_skill["result"]["structuredContent"]["data"]["removed"], true);
+
+    // Custom Web MCP rejects non-https URL and never echoes secrets.
+    let bad_mcp = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3210,
+        "method": "tools/call",
+        "params": { "name": "gemini_add_web_mcp", "arguments": { "server_url": "http://insecure.example.com/mcp" } }
+    }))
+    .unwrap();
+    assert_eq!(bad_mcp["result"]["isError"], true);
+
+    let secret_sentinel = "SUPER_SECRET_TOKEN_XYZ_999";
+    let add_mcp = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3211,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_add_web_mcp",
+            "arguments": {
+                "server_url": "https://mcp.example.com/mcp",
+                "name": "MyMCP",
+                "client_id": "cid-1",
+                "client_secret": secret_sentinel
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(add_mcp["result"]["isError"], false);
+    assert!(!add_mcp.to_string().contains(secret_sentinel), "client_secret must never be echoed");
+
+    let list_mcp = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3212,
+        "method": "tools/call",
+        "params": { "name": "gemini_list_web_mcps", "arguments": {} }
+    }))
+    .unwrap();
+    assert_eq!(list_mcp["result"]["structuredContent"]["data"]["apps"].as_array().unwrap().len(), 1);
+
+    let rm_mcp = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3213,
+        "method": "tools/call",
+        "params": { "name": "gemini_remove_web_mcp", "arguments": { "name": "MyMCP" } }
+    }))
+    .unwrap();
+    assert_eq!(rm_mcp["result"]["structuredContent"]["data"]["removed"], true);
+
+    // probe_dom accepts gemini.google.com URL and rejects external host.
+    let probe_ok = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3220,
+        "method": "tools/call",
+        "params": { "name": "gemini_probe_dom", "arguments": { "url": "https://gemini.google.com/usage" } }
+    }))
+    .unwrap();
+    assert_eq!(probe_ok["result"]["isError"], false);
+    let probe_bad = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3221,
+        "method": "tools/call",
+        "params": { "name": "gemini_probe_dom", "arguments": { "url": "https://example.com/bad" } }
+    }))
+    .unwrap();
+    assert_eq!(probe_bad["result"]["isError"], true);
 
     // Opt-in include_details=true on wait returns full ConversationRecord.
     let wait_full = rpc(json!({

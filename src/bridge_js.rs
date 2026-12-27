@@ -586,15 +586,25 @@ pub fn js_pick_open_menu_mode(mode: &TaskMode) -> String {
 }
 
 /// Step 1 of Gemini Web model selection: check whether the composer model button already
-/// displays the requested model label; otherwise click it to open the dropdown menu.
+/// displays the requested high-tier model label; otherwise click it to open the dropdown menu.
 pub fn js_open_model_picker(overrides: &SelectorOverrides, model_raw: &str) -> String {
     let ov = selector_arrays_js(overrides);
     let candidates = json!(crate::models::model_candidate_labels(model_raw));
+    let req_lower = model_raw.trim().to_ascii_lowercase();
+    let wants_low = ["flash", "fast", "low", "lite", "低", "快速", "极速"]
+        .iter()
+        .any(|t| req_lower.contains(t));
+    let wants_highest = matches!(
+        req_lower.replace(['-', ' '], "_").as_str(),
+        "highest" | "best" | "max" | "high" | "ultra" | "pro_high" | "auto_high"
+    );
     format!(
         r#"(() => {{
   {ov}
   {COMMON_HELPERS}
   const labels = {candidates};
+  const wantsLow = {wants_low};
+  const wantsHighest = {wants_highest};
   if (labels.length === 0) {{
     return JSON.stringify({{ applied: true, note: 'default/auto model active' }});
   }}
@@ -604,10 +614,24 @@ pub fn js_open_model_picker(overrides: &SelectorOverrides, model_raw: &str) -> S
   }}
   const curText = String(btn.el.innerText || btn.el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
   const curLower = curText.toLowerCase();
-  for (const label of labels) {{
-    const l = String(label).toLowerCase();
-    if (curLower === l || curLower.includes(l)) {{
-      return JSON.stringify({{ applied: true, note: 'already on model: ' + curText }});
+  const hasHighToken = /\b(?:ultra|xhigh|high|max|pro)\b/.test(curLower) || curText.includes('超高') || curText.includes('高') || curText.includes('深度思考');
+  const hasLowToken = /\b(?:low|lite|flash|fast|quick)\b/.test(curLower) || curText.includes('低') || curText.includes('快速') || curText.includes('极速');
+  if (wantsHighest) {{
+    if (hasHighToken && !hasLowToken && (curLower.includes('ultra') || curLower.includes('xhigh') || curText.includes('超高') || curLower.includes('3 pro') || curLower.includes('pro high'))) {{
+      return JSON.stringify({{ applied: true, note: 'already on highest-tier model: ' + curText }});
+    }}
+  }} else {{
+    for (const label of labels) {{
+      const l = String(label).toLowerCase();
+      if (curLower === l || (curLower.includes(l) && (wantsLow || hasHighToken || !hasLowToken))) {{
+        // If user asked for a family like "helium"/"neon" (high preferred) and button lacks explicit High/高 token,
+        // open the dropdown anyway so we can upgrade to "氦 高" / "Neon High" when available.
+        const isBaseFamily = l === 'helium' || l === '氦' || l === 'neon' || l === '氖' || l === 'hydrogen' || l === '氢' || l === 'carbon' || l === '碳';
+        if (!wantsLow && isBaseFamily && !hasHighToken) {{
+          continue;
+        }}
+        return JSON.stringify({{ applied: true, note: 'already on model: ' + curText }});
+      }}
     }}
   }}
   btn.el.click();
@@ -616,13 +640,19 @@ pub fn js_open_model_picker(overrides: &SelectorOverrides, model_raw: &str) -> S
     )
 }
 
-/// Step 2 of Gemini Web model selection: pick the matching option inside the opened menu,
-/// honestly reporting available options if none matches.
+/// Step 2 of Gemini Web model selection: pick the highest-scoring matching option inside
+/// the opened menu, preferring higher-tier variants (`Ultra`/`XHigh`/`High`/`高`/`Pro`)
+/// unless a fast/low tier was explicitly requested.
 pub fn js_pick_model_option(model_raw: &str) -> String {
     let candidates = json!(crate::models::model_candidate_labels(model_raw));
+    let req_lower = model_raw.trim().to_ascii_lowercase();
+    let wants_low = ["flash", "fast", "low", "lite", "低", "快速", "极速"]
+        .iter()
+        .any(|t| req_lower.contains(t));
     format!(
         r#"(() => {{
   const labels = {candidates};
+  const wantsLow = {wants_low};
   function isVisible(el) {{
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -633,30 +663,43 @@ pub fn js_pick_model_option(model_raw: &str) -> String {
   const seen = [];
   for (const el of items) {{
     const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-    if (txt && txt.length <= 64 && !seen.includes(txt)) seen.push(txt);
+    if (txt && txt.length <= 80 && !seen.includes(txt)) seen.push(txt);
   }}
-  // Pass 1: exact or word-level match
-  for (const label of labels) {{
-    const l = String(label).toLowerCase();
-    for (const el of items) {{
-      const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-      const tl = txt.toLowerCase();
-      if (tl === l || tl.startsWith(l + ' ') || tl.endsWith(' ' + l)) {{
-        el.click();
-        return JSON.stringify({{ applied: true, note: 'selected model: ' + txt }});
+  function tierBonus(txt) {{
+    if (wantsLow) return 0;
+    const tl = txt.toLowerCase();
+    let bonus = 0;
+    if (tl.includes('ultra') || tl.includes('xhigh') || txt.includes('超高')) bonus += 40;
+    else if (/\bhigh\b|\bmax\b/.test(tl) || txt.includes('高')) bonus += 30;
+    if (/\bpro\b/.test(tl) || tl.includes('3 pro') || tl.includes('2.5 pro') || txt.includes('高级')) bonus += 20;
+    if (tl.includes('thinking') || txt.includes('深度思考')) bonus += 10;
+    if (/\blow\b|\blite\b|\bflash\b|\bfast\b/.test(tl) || txt.includes('低') || txt.includes('快速') || txt.includes('极速')) bonus -= 30;
+    return bonus;
+  }}
+  let best = null;
+  for (const el of items) {{
+    const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length > 96) continue;
+    const tl = txt.toLowerCase();
+    for (let idx = 0; idx < labels.length; idx++) {{
+      const l = String(labels[idx]).toLowerCase();
+      let matchBonus = -1;
+      if (tl === l) matchBonus = 200;
+      else if (tl.startsWith(l + ' ') || tl.endsWith(' ' + l) || tl.includes(' ' + l + ' ')) matchBonus = 140;
+      else if (tl.includes(l)) matchBonus = 90;
+      if (matchBonus > 0) {{
+        const orderBonus = Math.max(0, 60 - idx * 4);
+        const score = matchBonus + orderBonus + tierBonus(txt);
+        if (!best || score > best.score) {{
+          best = {{ el, txt, score }};
+        }}
+        break;
       }}
     }}
   }}
-  // Pass 2: contained substring match
-  for (const label of labels) {{
-    const l = String(label).toLowerCase();
-    for (const el of items) {{
-      const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-      if (txt.length <= 80 && txt.toLowerCase().includes(l)) {{
-        el.click();
-        return JSON.stringify({{ applied: true, note: 'selected model: ' + txt }});
-      }}
-    }}
+  if (best) {{
+    best.el.click();
+    return JSON.stringify({{ applied: true, note: 'selected model: ' + best.txt + ' (score=' + best.score + ')' }});
   }}
   document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', code: 'Escape', bubbles: true }}));
   return JSON.stringify({{ applied: false, note: 'model option not found; available=[' + seen.slice(0, 12).join(', ') + ']' }});
@@ -1471,6 +1514,926 @@ pub fn js_attach_file(
     return JSON.stringify({{ ok: true, method: 'file_input' }});
   }}
   return JSON.stringify({{ ok: false, error: 'unknown attach tier: ' + tier }});
+}})()"#
+    )
+}
+
+const ANGULAR_SET_VALUE_HELPER: &str = r#"
+function setAngularValue(el, val) {
+  if (!el) return false;
+  el.scrollIntoView({ block: 'center', behavior: 'instant' });
+  el.focus();
+  const text = String(val ?? '');
+  if (el.tagName === 'TEXTAREA') {
+    const proto = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    if (proto && proto.set) proto.set.call(el, text);
+    else el.value = text;
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+  if (el.tagName === 'INPUT') {
+    const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    if (proto && proto.set) proto.set.call(el, text);
+    else el.value = text;
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+  if (el.isContentEditable) {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.execCommand('delete', false, null);
+    let pasted = false;
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+      el.dispatchEvent(ev);
+      pasted = (el.innerText || el.textContent || '').trim().length > 0 || text.length === 0;
+    } catch (_) {}
+    if (!pasted) {
+      document.execCommand('insertText', false, text);
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+  }
+  return false;
+}
+function clickMouse(el) {
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  el.scrollIntoView({ block: 'center', behavior: 'instant' });
+  try {
+    el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, pointerType: 'mouse' }));
+    el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, pointerType: 'mouse' }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 }));
+    el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, pointerType: 'mouse' }));
+    el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 }));
+  } catch (_) {}
+  el.click();
+}
+function labelForField(el) {
+  const parts = [];
+  if (el.getAttribute('aria-label')) parts.push(el.getAttribute('aria-label'));
+  if (el.getAttribute('placeholder')) parts.push(el.getAttribute('placeholder'));
+  if (el.getAttribute('data-placeholder')) parts.push(el.getAttribute('data-placeholder'));
+  if (el.getAttribute('name')) parts.push(el.getAttribute('name'));
+  if (el.id) {
+    const lbl = document.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
+    if (lbl) parts.push(lbl.innerText || lbl.textContent || '');
+  }
+  const wrap = el.closest('mat-form-field, label, [role="group"], .form-field, .field');
+  if (wrap) {
+    const ml = wrap.querySelector('mat-label, label, .label, .field-label');
+    if (ml) parts.push(ml.innerText || ml.textContent || '');
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+function isCustomizeWall() {
+  const url = String(location.href || '');
+  const isAccounts = url.includes('accounts.google.com') || url.includes('/ServiceLogin');
+  const txt = document.body ? (document.body.innerText || '').slice(0, 3000) : '';
+  const lower = txt.toLowerCase();
+  const signIn = !!(typeof findSignInControl === 'function' ? findSignInControl() : null);
+  const acct = !!(typeof findAccountControl === 'function' ? findAccountControl() : null);
+  const loginWall = isAccounts || (signIn && !acct);
+  const challengeWall = !!document.querySelector('iframe[src*="recaptcha"], iframe[src*="challenge"], #captcha-form')
+    || lower.includes("verify it's you") || lower.includes('unusual traffic')
+    || txt.includes('异常流量') || txt.includes('验证您的身份');
+  return { loginWall, challengeWall, url };
+}
+"#;
+
+/// Type `@<skill_name>` at the end of the composer WITHOUT clearing existing content,
+/// triggering Gemini Web's `@` mention autocomplete dropdown.
+pub fn js_type_skill_mention(overrides: &SelectorOverrides, skill_name: &str) -> String {
+    let ov = selector_arrays_js(overrides);
+    let clean = skill_name.trim().trim_start_matches('@').trim();
+    let mention_lit = js_str(&format!("@{clean}"));
+    format!(
+        r#"(() => {{
+  {ov}
+  {COMMON_HELPERS}
+  const hit = findInput();
+  if (!hit) return JSON.stringify({{ ok: false, error: 'prompt input not found' }});
+  const el = hit.el;
+  el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+  el.focus();
+  const mention = {mention_lit};
+  const existing = readComposerText(el);
+  const prefix = (existing.length > 0 && !/\s$/.test(existing)) ? ' ' : '';
+  const toInsert = prefix + mention;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
+    const pos = el.value.length;
+    el.selectionStart = el.selectionEnd = pos;
+    el.dispatchEvent(new KeyboardEvent('keydown', {{ key: '@', code: 'Digit2', shiftKey: true, bubbles: true, cancelable: true }}));
+    el.value = el.value + toInsert;
+    el.selectionStart = el.selectionEnd = el.value.length;
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: toInsert, inputType: 'insertText' }}));
+    el.dispatchEvent(new KeyboardEvent('keyup', {{ key: '@', code: 'Digit2', shiftKey: true, bubbles: true }}));
+  }} else {{
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    el.dispatchEvent(new KeyboardEvent('keydown', {{ key: '@', code: 'Digit2', shiftKey: true, bubbles: true, cancelable: true }}));
+    document.execCommand('insertText', false, toInsert);
+    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: toInsert, inputType: 'insertText' }}));
+    el.dispatchEvent(new KeyboardEvent('keyup', {{ key: '@', code: 'Digit2', shiftKey: true, bubbles: true }}));
+  }}
+  return JSON.stringify({{ ok: true, inserted: toInsert }});
+}})()"#
+    )
+}
+
+/// Click the matching item inside Gemini Web's `@` mention popup for `skill_name`.
+pub fn js_pick_skill_mention(overrides: &SelectorOverrides, skill_name: &str) -> String {
+    let ov = selector_arrays_js(overrides);
+    let clean = skill_name.trim().trim_start_matches('@').trim();
+    let target_lit = js_str(clean);
+    format!(
+        r#"(() => {{
+  {ov}
+  {COMMON_HELPERS}
+  {ANGULAR_SET_VALUE_HELPER}
+  const target = String({target_lit} || '').trim().toLowerCase();
+  const sels = [
+    '.cdk-overlay-pane [role="option"]',
+    '.cdk-overlay-pane [role="menuitem"]',
+    '.cdk-overlay-pane mat-option',
+    '[role="listbox"] [role="option"]',
+    '[role="listbox"] button',
+    '[data-test-id*="mention" i] [role="option"]',
+    '[data-test-id*="mention" i] button',
+    '[data-test-id*="skill" i]',
+    '[data-test-id*="extension" i]',
+    'at-mention-menu button',
+    'at-mention-menu [role="option"]'
+  ];
+  const seen = new Set();
+  const items = [];
+  for (const sel of sels) {{
+    try {{
+      document.querySelectorAll(sel).forEach(el => {{
+        if (!seen.has(el) && isVisible(el) && !el.closest('model-response, user-query, nav, aside')) {{
+          seen.add(el);
+          items.push(el);
+        }}
+      }});
+    }} catch (_) {{}}
+  }}
+  const available = items.map(el => String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 64)).filter(Boolean);
+  let best = null;
+  for (const el of items) {{
+    const raw = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const firstLine = String(el.innerText || '').split('\n')[0].trim().toLowerCase();
+    const rl = raw.toLowerCase();
+    let score = -1;
+    if (firstLine === target || rl === target || firstLine === '@' + target) score = 300;
+    else if (firstLine.startsWith(target) || rl.startsWith(target)) score = 200;
+    else if (rl.includes(target)) score = 100;
+    if (score > 0 && (!best || score > best.score)) {{
+      best = {{ el, label: raw.slice(0, 80), score }};
+    }}
+  }}
+  if (best) {{
+    clickMouse(best.el);
+    return JSON.stringify({{ matched: true, matched_label: best.label, available: available.slice(0, 15) }});
+  }}
+  return JSON.stringify({{ matched: false, matched_label: null, available: available.slice(0, 15) }});
+}})()"#
+    )
+}
+
+/// Move caret to the end of the composer and append a space separator if needed so
+/// subsequent pasted prompt text does NOT clear `@skill` mention chips.
+pub fn js_append_composer_separator(overrides: &SelectorOverrides) -> String {
+    let ov = selector_arrays_js(overrides);
+    format!(
+        r#"(() => {{
+  {ov}
+  {COMMON_HELPERS}
+  const hit = findInput();
+  if (!hit) return JSON.stringify({{ ok: false, error: 'prompt input not found' }});
+  const el = hit.el;
+  el.focus();
+  const txt = readComposerText(el);
+  const needsSpace = txt.length > 0 && !/\s$/.test(txt);
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
+    if (needsSpace) el.value = el.value + ' ';
+    el.selectionStart = el.selectionEnd = el.value.length;
+    if (needsSpace) el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: ' ', inputType: 'insertText' }}));
+  }} else {{
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    if (needsSpace) document.execCommand('insertText', false, ' ');
+  }}
+  return JSON.stringify({{ ok: true, added_space: needsSpace }});
+}})()"#
+    )
+}
+
+/// Scrape skills listed on `https://gemini.google.com/customize/skills`.
+pub fn js_list_skills(query: Option<&str>, installed_only: bool) -> String {
+    let q_lit = query.map(js_str).unwrap_or_else(|| "null".into());
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const w = isCustomizeWall();
+  if (w.loginWall || w.challengeWall) {{
+    return JSON.stringify({{
+      ok: false, login_wall: w.loginWall, challenge_wall: w.challengeWall,
+      url: w.url, skills: [], diagnostic_note: w.loginWall ? 'login required' : 'challenge required'
+    }});
+  }}
+  const q = {q_lit};
+  const ql = q ? String(q).trim().toLowerCase() : null;
+  const installedOnly = {installed_only};
+
+  // Walk headings and skill card containers in document order so we know which section each card belongs to.
+  let currentSection = 'unknown';
+  let currentInstalled = false;
+  const skills = [];
+  const seenNames = new Set();
+  const ignoreTexts = new Set(['发现', '关联应用', 'skill', 'skills', '完成', 'done', '创建', 'create', '使用 gemini 创建', '手动创建', '上传', '搜索', 'search', '了解详情', 'learn more', 'agent', '发起新对话', '库', '已安排', '自定义', '更多', 'more_horiz', 'more_vert', 'add', 'add_2', 'arrow_drop_down']);
+
+  function stripIconTokens(s) {{
+    return String(s || '')
+      .replace(/^(?:add_2|add|edit|description|article|extension|spark|auto_awesome)\s+/i, '')
+      .replace(/\s*(?:more_horiz|more_vert|add_2|add|check|info|arrow_drop_down|expand_more|chevron_right|⋮|\+|ⓘ)\s*$/gi, '')
+      .trim();
+  }}
+  function isActionButton(b) {{
+    if (!b) return false;
+    const t = String(b.innerText || b.textContent || '').trim().toLowerCase();
+    const aria = String(b.getAttribute('aria-label') || '').trim().toLowerCase();
+    return t === 'more_horiz' || t === 'more_vert' || t === 'add' || t === 'add_2' || t === '⋮' || t === '+'
+      || aria.includes('更多') || aria.includes('more') || aria.includes('选项') || aria.includes('option')
+      || aria.includes('添加') || aria.includes('add') || aria.includes('install');
+  }}
+  function isAddActionButton(b) {{
+    if (!b) return false;
+    const t = String(b.innerText || b.textContent || '').trim().toLowerCase();
+    const aria = String(b.getAttribute('aria-label') || '').trim().toLowerCase();
+    return t === 'add' || t === 'add_2' || t === '+' || aria.includes('添加') || aria.includes('add') || aria.includes('install');
+  }}
+  function sectionForElement(el) {{
+    // Walk preceding headings in document order.
+    let sec = 'unknown';
+    let inst = false;
+    const headings = document.querySelectorAll('h1, h2, h3, h4, [role="heading"], [class*="section-title" i], [class*="header" i]');
+    for (const h of headings) {{
+      if (isInSidebarOrHeader(h)) continue;
+      const pos = h.compareDocumentPosition(el);
+      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {{
+        const ht = String(h.innerText || '').trim();
+        const hl = ht.toLowerCase();
+        if (ht.includes('已安装') || hl.includes('installed')) {{ sec = 'installed'; inst = true; }}
+        else if (ht.startsWith('全部') || hl.startsWith('all')) {{ sec = 'all'; inst = false; }}
+      }}
+    }}
+    return {{ sec, inst }};
+  }}
+  function isInSidebarOrHeader(el) {{
+    return !!el.closest('nav, aside, bard-sidenav, [role="banner"], header, .mat-mdc-menu-panel, .cdk-overlay-pane');
+  }}
+  function pushSkillCandidate(el, nameRaw, descRaw, installedHint, sectionHint) {{
+    const name = stripIconTokens(nameRaw);
+    const desc = stripIconTokens(descRaw);
+    if (!name || name.length > 80) return;
+    const nl = name.toLowerCase();
+    if (ignoreTexts.has(nl) || nl.startsWith('gem 已迁移') || nl.startsWith('添加或创建') || nl.startsWith('已安装') || nl.startsWith('全部') || nl === 'more_horiz' || nl === 'more_vert') return;
+    if (seenNames.has(nl)) return;
+    seenNames.add(nl);
+    const secInfo = sectionHint ? {{ sec: sectionHint, inst: installedHint }} : sectionForElement(el);
+    const installed = secInfo.sec === 'installed' ? true : installedHint;
+    const link = el.tagName === 'A' ? el : (el.querySelector ? el.querySelector('a[href]') : null);
+    const url = link ? link.href : null;
+    if (installedOnly && !installed) return;
+    if (ql && !nl.includes(ql) && !desc.toLowerCase().includes(ql)) return;
+    skills.push({{ name, description: desc.slice(0, 240), installed, section: secInfo.sec, url }});
+  }}
+
+  // Strategy 1 (live Gemini Web /customize/skills DOM): content buttons formatted as `"Name, Description"`
+  // paired with a sibling `more_horiz` / `error` / `add` button in the same row container.
+  const skillSkip = new Set(['发现', '关联应用', 'skill', 'skills', '自定义', 'custom', '完成', 'done', '创建', 'create', '了解详情', 'learn more', '以后再说', 'not now', '查看', 'view', 'error', 'more_horiz', 'more_vert', 'add', 'add_2']);
+  const mainBtns = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .filter(b => isVisible(b) && !isInSidebarOrHeader(b));
+  for (const b of mainBtns) {{
+    const raw = String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const clean = stripIconTokens(raw);
+    if (!clean || clean.length < 2) continue;
+    const cl = clean.toLowerCase();
+    if (skillSkip.has(cl) || cl.startsWith('创建') || cl.startsWith('create')) continue;
+    const commaIdx = clean.indexOf(', ');
+    const row = b.parentElement || b;
+    const sibBtns = Array.from(row.querySelectorAll('button')).filter(x => x !== b);
+    const hasRowAction = sibBtns.some(isActionButton);
+    if (commaIdx > 0 && commaIdx <= 80 && (hasRowAction || clean.length > 6)) {{
+      const name = clean.slice(0, commaIdx).trim();
+      const desc = clean.slice(commaIdx + 2).trim();
+      const hasAdd = sibBtns.some(isAddActionButton);
+      const secInfo = sectionForElement(b);
+      const inst = secInfo.sec === 'installed' ? true : !hasAdd;
+      pushSkillCandidate(row, name, desc, inst, secInfo.sec);
+    }} else if (hasRowAction && clean.length <= 80) {{
+      const hasAdd = sibBtns.some(isAddActionButton);
+      const secInfo = sectionForElement(b);
+      const inst = secInfo.sec === 'installed' ? true : !hasAdd;
+      pushSkillCandidate(row, clean, '', inst, secInfo.sec);
+    }}
+  }}
+
+  // Strategy 2: pair action buttons with row container text if Strategy 1 found nothing.
+  if (skills.length === 0) {{
+    const actionBtns = mainBtns.filter(isActionButton);
+    for (const ab of actionBtns) {{
+      const isAdd = isAddActionButton(ab);
+      const row = ab.parentElement;
+      if (!row) continue;
+      let labelEl = ab.previousElementSibling;
+      while (labelEl && /^(?:error|info|warning)$/i.test(String(labelEl.innerText || labelEl.getAttribute('aria-label') || '').trim())) {{
+        labelEl = labelEl.previousElementSibling;
+      }}
+      let raw = labelEl ? String(labelEl.innerText || labelEl.getAttribute('aria-label') || '').trim() : '';
+      if (!raw) raw = String(row.innerText || '').trim();
+      const lines = raw.split('\n').map(s => s.trim()).filter(l => l && !/^(?:more_horiz|more_vert|add_2|add|check|info|error|description|article|⋮|\+|ⓘ)$/i.test(l));
+      if (lines.length === 0 || lines.length > 6 || raw.length > 1500) continue;
+      const secInfo = sectionForElement(ab);
+      const inst = secInfo.sec === 'installed' ? true : !isAdd;
+      if (lines.length === 1 && lines[0].includes(', ')) {{
+        const idx = lines[0].indexOf(', ');
+        pushSkillCandidate(row, lines[0].slice(0, idx), lines[0].slice(idx + 2), inst, secInfo.sec);
+      }} else {{
+        pushSkillCandidate(row, lines[0], lines.slice(1).join(' '), inst, secInfo.sec);
+      }}
+    }}
+  }}
+
+  // Strategy 2: fallback scan of cards/headings/items if Strategy 1 found nothing.
+  if (skills.length === 0) {{
+    const allNodes = Array.from(document.querySelectorAll('[class*="skill" i], [data-test-id*="skill" i], mat-card, li, a[href*="skill"]'))
+      .filter(el => isVisible(el) && !isInSidebarOrHeader(el));
+    for (const el of allNodes) {{
+      const rawText = String(el.innerText || '').trim();
+      const lines = rawText.split('\n').map(s => s.trim()).filter(l => l && !/^(?:more_horiz|more_vert|add_2|add|check|info|⋮|\+|ⓘ)$/i.test(l));
+      if (lines.length === 0 || lines.length > 6 || rawText.length > 260) continue;
+      const cardHtml = String(el.innerHTML || '').toLowerCase();
+      const hasAddIcon = !!el.querySelector('button[aria-label*="添加"], button[aria-label*="add" i], button[aria-label*="install" i]')
+        || cardHtml.includes('>add<') || cardHtml.includes('>add_2<');
+      const secInfo = sectionForElement(el);
+      pushSkillCandidate(el, lines[0], lines.slice(1).join(' '), secInfo.sec === 'installed' ? true : !hasAddIcon, secInfo.sec);
+    }}
+  }}
+
+  const createBtn = Array.from(document.querySelectorAll('button')).find(b => isVisible(b) && !isInSidebarOrHeader(b) && /^(?:创建|create|新建|new)/i.test(stripIconTokens(b.innerText || b.getAttribute('aria-label') || '')));
+  const availBtns = Array.from(document.querySelectorAll('button, [role="tab"]'))
+    .filter(b => isVisible(b) && !isInSidebarOrHeader(b))
+    .map(b => String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .slice(0, 20);
+  return JSON.stringify({{
+    ok: true,
+    login_wall: false,
+    challenge_wall: false,
+    url: w.url,
+    skills,
+    create_button_found: !!createBtn,
+    available_buttons: availBtns,
+    diagnostic_note: 'Found ' + skills.length + ' skill(s) on ' + w.url
+  }});
+}})()"#
+    )
+}
+
+/// Step 1 of creating a skill: detect whether editor inputs are already open, otherwise click `创建`/`Create`.
+pub fn js_open_manual_skill_editor(upload_mode: bool) -> String {
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const w = isCustomizeWall();
+  if (w.loginWall || w.challengeWall) {{
+    return JSON.stringify({{ already_open: false, menu_opened: false, login_wall: w.loginWall, challenge_wall: w.challengeWall, note: w.loginWall ? 'login required' : 'challenge required' }});
+  }}
+  const uploadMode = {upload_mode};
+  const isInMain = el => !el.closest('nav, aside, bard-sidenav');
+  if (uploadMode) {{
+    const fi = Array.from(document.querySelectorAll('input[type="file"]')).find(isInMain);
+    if (fi) return JSON.stringify({{ already_open: true, menu_opened: false, note: 'file upload input already visible' }});
+  }} else {{
+    const tas = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).filter(el => isVisible(el) && isInMain(el));
+    const inps = Array.from(document.querySelectorAll('input[type="text"], input:not([type])')).filter(el => isVisible(el) && isInMain(el) && !/search|搜索/i.test(labelForField(el)));
+    if (tas.length > 0 || inps.length >= 2) {{
+      return JSON.stringify({{ already_open: true, menu_opened: false, note: 'skill editor form already open (inputs=' + inps.length + ', textareas=' + tas.length + ')' }});
+    }}
+  }}
+  const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => isVisible(el) && isInMain(el));
+  const createBtn = btns.find(b => {{
+    const t = String(b.innerText || b.getAttribute('aria-label') || '').replace(/^(?:add_2|add)\s+/i, '').replace(/\s+/g, ' ').trim();
+    return /^(?:创建|create|新建|new skill|new)(\s|$|arrow_drop_down|▾|▼)/i.test(t) && !t.includes('使用 Gemini');
+  }});
+  if (createBtn) {{
+    clickMouse(createBtn);
+    return JSON.stringify({{ already_open: false, menu_opened: true, note: 'clicked create button: ' + String(createBtn.innerText || '').replace(/\s+/g, ' ').trim() }});
+  }}
+  return JSON.stringify({{ already_open: false, menu_opened: false, note: 'create button not found on page; url=' + w.url }});
+}})()"#
+    )
+}
+
+/// Step 2 of creating a skill: pick `手动创建` / `Create manually` (or `上传` / `Upload`) from the create dropdown.
+pub fn js_click_skill_create_menu_item(upload_mode: bool) -> String {
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const uploadMode = {upload_mode};
+  const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .mat-mdc-menu-panel button, [role="menu"] [role="menuitem"], [role="option"]'))
+    .filter(isVisible);
+  const available = items.map(el => String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const hit = items.find(el => {{
+    const t = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (uploadMode) return t.includes('上传') || t.includes('upload');
+    return t.includes('手动创建') || t.includes('manual') || t.includes('create manually') || t.includes('scratch');
+  }});
+  if (hit) {{
+    clickMouse(hit);
+    return JSON.stringify({{ clicked: true, label: String(hit.innerText || '').replace(/\s+/g, ' ').trim(), available }});
+  }}
+  return JSON.stringify({{ clicked: false, available }});
+}})()"#
+    )
+}
+
+/// Fill visible Gemini Web skill editor fields (name, description, instructions).
+pub fn js_fill_skill_editor(
+    name: &str,
+    description: Option<&str>,
+    instructions: Option<&str>,
+) -> String {
+    let name_lit = js_str(name);
+    let desc_lit = description.map(js_str).unwrap_or_else(|| "null".into());
+    let instr_lit = instructions.map(js_str).unwrap_or_else(|| "null".into());
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const isInMain = el => !el.closest('nav, aside, bard-sidenav');
+  const fields = Array.from(document.querySelectorAll('input[type="text"], input:not([type]), textarea, [contenteditable="true"]'))
+    .filter(el => isVisible(el) && isInMain(el) && !el.disabled && !el.readOnly)
+    .filter(el => {{
+      const l = labelForField(el);
+      return !(el.tagName === 'INPUT' && (l.includes('search') || l.includes('搜索')));
+    }});
+  const fieldsFound = fields.map(el => {{
+    const r = el.getBoundingClientRect();
+    return el.tagName.toLowerCase() + ':' + (labelForField(el).slice(0, 40) || Math.round(r.width) + 'x' + Math.round(r.height));
+  }});
+
+  let nameEl = fields.find(el => /名称|技能名|标题|skill\s*name|\bname\b|\btitle\b/.test(labelForField(el)));
+  let descEl = fields.find(el => el !== nameEl && /描述|简介|说明|description|summary/.test(labelForField(el)));
+  let instrEl = fields.find(el => el !== nameEl && el !== descEl && /指令|规则|内容|提示词|instruction|prompt|system|guideline|body/.test(labelForField(el)));
+
+  // Fallback heuristics by element type and vertical size.
+  if (!nameEl) nameEl = fields.find(el => el.tagName === 'INPUT');
+  const multiLines = fields.filter(el => el !== nameEl && (el.tagName === 'TEXTAREA' || el.isContentEditable));
+  if (!instrEl && multiLines.length > 0) {{
+    const sorted = multiLines.slice().sort((a, b) => b.getBoundingClientRect().height - a.getBoundingClientRect().height);
+    instrEl = sorted[0];
+  }}
+  if (!descEl) {{
+    descEl = fields.find(el => el !== nameEl && el !== instrEl);
+  }}
+
+  const filled = [];
+  if (nameEl && setAngularValue(nameEl, {name_lit})) filled.push('name');
+  const descVal = {desc_lit};
+  if (descVal !== null && descEl && setAngularValue(descEl, descVal)) filled.push('description');
+  const instrVal = {instr_lit};
+  if (instrVal !== null && instrEl && setAngularValue(instrEl, instrVal)) filled.push('instructions');
+
+  const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => isVisible(el) && isInMain(el));
+  const btnLabels = btns.map(b => String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 20);
+  const saveBtn = btns.find(b => /^(?:保存|save|创建|create|完成|done|发布|publish)$/i.test(String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()));
+  return JSON.stringify({{
+    ok: filled.length > 0,
+    fields_found: fieldsFound,
+    filled,
+    save_button_found: !!saveBtn,
+    save_button_disabled: saveBtn ? (!!saveBtn.disabled || saveBtn.getAttribute('aria-disabled') === 'true') : false,
+    available_buttons: btnLabels,
+    url: String(location.href || '')
+  }});
+}})()"#
+    )
+}
+
+/// Click the primary Save / Create button in the Gemini Web skill editor.
+pub fn js_click_skill_save() -> String {
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const isInMain = el => !el.closest('nav, aside, bard-sidenav');
+  const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => isVisible(el) && isInMain(el));
+  const available = btns.map(b => String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 20);
+  const hit = btns.find(b => {{
+    const t = String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (/取消|cancel|使用 gemini/i.test(t)) return false;
+    return /^(?:保存|save|创建|create|发布|publish|完成|done)$/i.test(t);
+  }});
+  if (hit && !hit.disabled && hit.getAttribute('aria-disabled') !== 'true') {{
+    clickMouse(hit);
+    return JSON.stringify({{ clicked: true, label: String(hit.innerText || '').trim(), available_buttons: available }});
+  }}
+  return JSON.stringify({{ clicked: false, disabled: hit ? true : false, available_buttons: available }});
+}})()"#
+    )
+}
+
+/// Upload a local SKILL.md / zip file into the skill upload dialog's `<input type="file">`.
+pub fn js_upload_skill_file(filename: &str, mime_type: &str, base64_data: &str) -> String {
+    let name_lit = js_str(filename);
+    let mime_lit = js_str(mime_type);
+    let b64_lit = js_str(base64_data);
+    format!(
+        r#"(() => {{
+  const inputs = Array.from(document.querySelectorAll('input[type="file"]'))
+    .filter(n => !n.closest('nav, aside, bard-sidenav'));
+  const chosen = inputs[0];
+  if (!chosen) return JSON.stringify({{ ok: false, error: 'no file input found on skill upload page' }});
+  const binStr = atob({b64_lit});
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+  const file = new File([bytes], {name_lit}, {{ type: {mime_lit}, lastModified: Date.now() }});
+  const dt = new DataTransfer();
+  dt.items.add(file);
+  chosen.files = dt.files;
+  chosen.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  chosen.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  return JSON.stringify({{ ok: true, filename: {name_lit} }});
+}})()"#
+    )
+}
+
+/// Open the `...` more-options menu on a skill card matching `name`.
+pub fn js_delete_skill_open_menu(name: &str) -> String {
+    let target_lit = js_str(name);
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const target = String({target_lit} || '').trim().toLowerCase();
+  const isInMain = el => !el.closest('nav, aside, bard-sidenav');
+  // Live Gemini Web DOM: button labeled `"Name, Description"` with sibling `more_horiz` / `more_vert` button.
+  const mainBtns = Array.from(document.querySelectorAll('button, [role="button"]'))
+    .filter(el => isVisible(el) && isInMain(el));
+  for (const b of mainBtns) {{
+    const raw = String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const lower = raw.toLowerCase();
+    const commaIdx = raw.indexOf(', ');
+    const namePart = commaIdx > 0 ? raw.slice(0, commaIdx).trim().toLowerCase() : lower;
+    if (namePart === target) {{
+      const row = b.parentElement || b;
+      const moreBtn = Array.from(row.querySelectorAll('button')).find(x => {{
+        if (x === b) return false;
+        const t = String(x.innerText || x.getAttribute('aria-label') || '').trim().toLowerCase();
+        return t === 'more_horiz' || t === 'more_vert' || t.includes('更多') || t.includes('more') || t.includes('option');
+      }});
+      if (moreBtn) {{
+        clickMouse(moreBtn);
+        return JSON.stringify({{ ok: true }});
+      }}
+    }}
+  }}
+  const cards = Array.from(document.querySelectorAll('[class*="skill" i], [data-test-id*="skill" i], mat-card, li, div'))
+    .filter(el => isVisible(el) && isInMain(el) && el.children.length <= 6 && (el.innerText || '').length <= 1500);
+  const card = cards.find(el => {{
+    const firstLine = String(el.innerText || '').split('\n')[0].trim().toLowerCase();
+    const btn = el.querySelector('button[aria-label*="更多"], button[aria-label*="more" i], button');
+    return !!btn && firstLine === target;
+  }});
+  if (!card) return JSON.stringify({{ ok: false, error: 'skill card not found: ' + target }});
+  const moreBtn = card.querySelector('button[aria-label*="更多"], button[aria-label*="more" i], button[aria-label*="选项"], button[aria-label*="option" i]')
+    || Array.from(card.querySelectorAll('button')).pop();
+  if (!moreBtn) return JSON.stringify({{ ok: false, error: 'more-options button not found on skill card' }});
+  clickMouse(moreBtn);
+  return JSON.stringify({{ ok: true }});
+}})()"#
+    )
+}
+
+/// Click `删除`/`Delete` in an open menu or confirmation dialog.
+pub fn js_delete_skill_confirm() -> String {
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const items = Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .mat-mdc-menu-panel button, mat-dialog-container button, [role="dialog"] button'))
+    .filter(isVisible);
+  const hit = items.find(el => {{
+    const t = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return t === '删除' || t === 'delete' || t === 'remove' || t === '移除' || t === '确认删除' || t.includes('delete');
+  }});
+  if (hit) {{
+    clickMouse(hit);
+    return JSON.stringify({{ clicked: true, label: String(hit.innerText || '').trim() }});
+  }}
+  return JSON.stringify({{ clicked: false, available: items.map(e => String(e.innerText || '').trim()).filter(Boolean) }});
+}})()"#
+    )
+}
+
+/// Click the `关联应用` / `Connected apps` tab on Gemini Web Customize pages.
+pub fn js_click_connected_apps_tab() -> String {
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const tabs = Array.from(document.querySelectorAll('a, button, [role="tab"]'))
+    .filter(el => isVisible(el) && !el.closest('nav, aside, bard-sidenav'));
+  const hit = tabs.find(el => {{
+    const t = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return t === '关联应用' || t === '已关联的应用' || t === 'connected apps' || t === 'apps' || t.includes('connected app');
+  }});
+  if (hit) {{
+    clickMouse(hit);
+    return JSON.stringify({{ clicked: true, label: String(hit.innerText || '').trim(), href: hit.getAttribute('href') || '' }});
+  }}
+  return JSON.stringify({{ clicked: false, url: String(location.href || '') }});
+}})()"#
+    )
+}
+
+/// Scrape connected apps and custom MCP servers on Gemini Web Customize -> Connected Apps.
+pub fn js_list_web_mcps() -> String {
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const w = isCustomizeWall();
+  if (w.loginWall || w.challengeWall) {{
+    return JSON.stringify({{
+      ok: false, login_wall: w.loginWall, challenge_wall: w.challengeWall,
+      url: w.url, apps: [], custom_add_available: false, diagnostic_note: w.loginWall ? 'login required' : 'challenge required'
+    }});
+  }}
+  const isInMain = el => !el.closest('nav, aside, bard-sidenav, .cdk-overlay-pane');
+  const stripIcons = s => String(s || '')
+    .replace(/^(?:add_2|add|edit|spark|auto_awesome|extension)\s+/i, '')
+    .replace(/\s*(?:more_horiz|more_vert|add_2|add|arrow_drop_down|chevron_right)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const btns = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => isVisible(el) && isInMain(el));
+  const addCustomBtn = btns.find(b => {{
+    const t = stripIcons(b.innerText || b.getAttribute('aria-label') || '').toLowerCase();
+    return t === '自定义' || t === '+ 自定义' || t === 'custom'
+      || t.includes('自定义应用') || t.includes('custom app') || t.includes('add custom')
+      || t.includes('添加 mcp') || t.includes('add mcp') || (t.includes('自定义') && t.includes('mcp'));
+  }});
+  const btnLabels = btns.map(b => String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 24);
+  const apps = [];
+  const seen = new Set();
+  const skipSet = new Set(['发现', '关联应用', 'skill', 'skills', '自定义', 'custom', '完成', 'done', 'more_horiz', 'more_vert']);
+
+  // Live Gemini Web /customize/connectors pattern: button `"Name, Description"` with sibling `more_horiz` button.
+  for (const b of btns) {{
+    const raw = String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const clean = stripIcons(raw);
+    if (!clean || clean.length < 2 || skipSet.has(clean.toLowerCase())) continue;
+    const next = b.nextElementSibling;
+    const nextTxt = next ? String(next.innerText || '').trim().toLowerCase() : '';
+    const hasSiblingMenu = next && (nextTxt === 'more_horiz' || nextTxt === 'more_vert');
+    const commaIdx = clean.indexOf(', ');
+    if (hasSiblingMenu || (commaIdx > 1 && commaIdx < 60 && clean.length > 16)) {{
+      const name = commaIdx > 0 ? clean.slice(0, commaIdx).trim() : clean.slice(0, 60).trim();
+      const desc = commaIdx > 0 ? clean.slice(commaIdx + 2).trim() : '';
+      const nl = name.toLowerCase();
+      if (!name || seen.has(nl) || skipSet.has(nl)) continue;
+      seen.add(nl);
+      const row = b.parentElement || b;
+      const rowText = String(row.innerText || raw);
+      const toggle = row.querySelector('input[type="checkbox"], [role="switch"], mat-slide-toggle');
+      const connected = toggle
+        ? (toggle.checked === true || toggle.getAttribute('aria-checked') === 'true' || String(toggle.className || '').includes('checked'))
+        : !/未关联|not connected|disconnected/i.test(rowText);
+      const urlMatch = rowText.match(/https:\/\/[^\s]+/);
+      const isCustom = /自定义|custom|mcp/i.test(rowText) || !!urlMatch;
+      apps.push({{
+        name,
+        description: desc.slice(0, 240),
+        connected,
+        is_custom: isCustom,
+        server_url: urlMatch ? urlMatch[0] : null,
+        section: isCustom ? 'custom' : 'connected_apps'
+      }});
+    }}
+  }}
+
+  // Secondary card/switch fallback.
+  if (apps.length === 0) {{
+    const cards = Array.from(document.querySelectorAll('mat-card, [class*="extension" i], [class*="app-card" i], [data-test-id*="extension" i], [data-test-id*="app" i], li'))
+      .filter(el => isVisible(el) && isInMain(el) && el.children.length <= 10);
+    for (const el of cards) {{
+      const raw = String(el.innerText || '').trim();
+      const lines = raw.split('\n').map(s => s.trim()).filter(Boolean);
+      if (lines.length === 0 || lines.length > 8 || raw.length > 360) continue;
+      const toggle = el.querySelector('input[type="checkbox"], [role="switch"], mat-slide-toggle');
+      if (!toggle && !raw.toLowerCase().includes('mcp') && !String(el.className || '').toLowerCase().includes('extension')) continue;
+      const name = stripIcons(lines[0]).slice(0, 80);
+      const nl = name.toLowerCase();
+      if (!name || seen.has(nl) || skipSet.has(nl)) continue;
+      seen.add(nl);
+      const desc = lines.slice(1).join(' ').slice(0, 240);
+      const connected = toggle
+        ? (toggle.checked === true || toggle.getAttribute('aria-checked') === 'true' || String(toggle.className || '').includes('checked'))
+        : /已关联|connected/i.test(raw);
+      const urlMatch = raw.match(/https:\/\/[^\s]+/);
+      const isCustom = /自定义|custom|mcp/i.test(raw) || !!urlMatch;
+      apps.push({{
+        name,
+        description: desc,
+        connected,
+        is_custom: isCustom,
+        server_url: urlMatch ? urlMatch[0] : null,
+        section: isCustom ? 'custom' : 'connected_apps'
+      }});
+    }}
+  }}
+  return JSON.stringify({{
+    ok: true,
+    login_wall: false,
+    challenge_wall: false,
+    url: w.url,
+    apps,
+    custom_add_available: !!addCustomBtn,
+    custom_add_label: addCustomBtn ? String(addCustomBtn.innerText || addCustomBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim() : null,
+    available_buttons: btnLabels,
+    diagnostic_note: addCustomBtn
+      ? ('Found ' + apps.length + ' app(s); custom MCP add button available')
+      : ('Found ' + apps.length + ' app(s); custom MCP button not detected (may require personal account / US region / English UI or different tab)')
+  }});
+}})()"#
+    )
+}
+
+/// Click the `Add a custom app` / `添加自定义应用` button on Gemini Web Connected Apps.
+pub fn js_open_add_web_mcp_dialog() -> String {
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const btns = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .filter(el => isVisible(el) && !el.closest('nav, aside, bard-sidenav'));
+  const hit = btns.find(b => {{
+    const t = String(b.innerText || b.getAttribute('aria-label') || '')
+      .replace(/^(?:add_2|add)\s+/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    return t === '自定义' || t === '+ 自定义' || t === 'custom'
+      || t.includes('添加自定义应用') || t.includes('add a custom app') || t.includes('add custom app')
+      || t.includes('添加 mcp') || t.includes('add mcp') || t.includes('custom app');
+  }});
+  if (hit) {{
+    clickMouse(hit);
+    return JSON.stringify({{ clicked: true, label: String(hit.innerText || '').trim() }});
+  }}
+  return JSON.stringify({{
+    clicked: false,
+    available_buttons: btns.map(b => String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 20)
+  }});
+}})()"#
+    )
+}
+
+/// Fill the custom MCP server dialog/form WITHOUT ever echoing secret values back.
+pub fn js_fill_add_web_mcp_form(
+    server_url: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+    bearer_token: Option<&str>,
+) -> String {
+    let url_lit = js_str(server_url);
+    let name_lit = name.map(js_str).unwrap_or_else(|| "null".into());
+    let desc_lit = description.map(js_str).unwrap_or_else(|| "null".into());
+    let cid_lit = client_id.map(js_str).unwrap_or_else(|| "null".into());
+    let csec_lit = client_secret.map(js_str).unwrap_or_else(|| "null".into());
+    let tok_lit = bearer_token.map(js_str).unwrap_or_else(|| "null".into());
+    let needs_adv = client_id.is_some() || client_secret.is_some() || bearer_token.is_some();
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const needsAdv = {needs_adv};
+  if (needsAdv) {{
+    const toggles = Array.from(document.querySelectorAll('button, [role="button"], mat-expansion-panel-header, summary'))
+      .filter(isVisible);
+    const adv = toggles.find(el => /高级|advanced|show more|展开/i.test(String(el.innerText || el.getAttribute('aria-label') || '')));
+    if (adv) clickMouse(adv);
+  }}
+  const scope = document.querySelector('[role="dialog"], mat-dialog-container, .cdk-overlay-pane') || document;
+  const inputs = Array.from(scope.querySelectorAll('input[type="url"], input[type="text"], input[type="password"], input:not([type]), textarea'))
+    .filter(el => isVisible(el) && !el.disabled && !el.readOnly && !el.closest('nav, aside, bard-sidenav'));
+
+  const urlEl = inputs.find(el => el.type === 'url' || /mcp|url|网址|服务器|server|endpoint/.test(labelForField(el)))
+    || inputs.find(el => el.tagName === 'INPUT' && el.type !== 'password');
+  const nameEl = inputs.find(el => el !== urlEl && /名称|\bname\b|标题|\btitle\b/.test(labelForField(el)));
+  const descEl = inputs.find(el => el !== urlEl && el !== nameEl && /描述|简介|description/.test(labelForField(el)));
+  const cidEl = inputs.find(el => /client[_\s-]*id|客户端\s*id/.test(labelForField(el)));
+  const csecEl = inputs.find(el => el.type === 'password' || /client[_\s-]*secret|客户端密钥|secret/.test(labelForField(el)));
+  const tokEl = inputs.find(el => el !== csecEl && /token|bearer|令牌|api[_\s-]*key/.test(labelForField(el)));
+
+  const matched = [];
+  if (urlEl && setAngularValue(urlEl, {url_lit})) matched.push('server_url');
+  const nv = {name_lit};
+  if (nv !== null && nameEl && setAngularValue(nameEl, nv)) matched.push('name');
+  const dv = {desc_lit};
+  if (dv !== null && descEl && setAngularValue(descEl, dv)) matched.push('description');
+  const cv = {cid_lit};
+  if (cv !== null && cidEl && setAngularValue(cidEl, cv)) matched.push('client_id');
+  const sv = {csec_lit};
+  if (sv !== null && csecEl && setAngularValue(csecEl, sv)) matched.push('client_secret');
+  const tv = {tok_lit};
+  if (tv !== null && tokEl && setAngularValue(tokEl, tv)) matched.push('bearer_token');
+
+  const btns = Array.from(scope.querySelectorAll('button, [role="button"]')).filter(isVisible);
+  const avail = btns.map(b => String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 20);
+  const submit = btns.find(b => {{
+    const t = String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (/取消|cancel|关闭|close|高级|advanced/i.test(t)) return false;
+    return /^(?:下一步|next|连接|connect|添加|add|保存|save|确定|confirm)$/i.test(t);
+  }});
+  let submitClicked = false;
+  if (matched.includes('server_url') && submit && !submit.disabled && submit.getAttribute('aria-disabled') !== 'true') {{
+    clickMouse(submit);
+    submitClicked = true;
+  }}
+  return JSON.stringify({{
+    ok: matched.includes('server_url'),
+    applied: submitClicked,
+    matched_fields: matched,
+    submit_clicked: submitClicked,
+    available_buttons: avail,
+    url: String(location.href || ''),
+    diagnostic_note: matched.includes('server_url')
+      ? (submitClicked ? 'Filled custom MCP form and submitted' : 'Filled custom MCP form; submit button disabled or awaiting manual step')
+      : 'Custom MCP URL input field not found'
+  }});
+}})()"#
+    )
+}
+
+/// Remove or disconnect a custom MCP app card matching `name`.
+pub fn js_remove_web_mcp(name: &str) -> String {
+    let target_lit = js_str(name);
+    format!(
+        r#"(() => {{
+  {COMMON_HELPERS}
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {ANGULAR_SET_VALUE_HELPER}
+  const target = String({target_lit} || '').trim().toLowerCase();
+  const cards = Array.from(document.querySelectorAll('mat-card, [class*="extension" i], [class*="app-card" i], li, div'))
+    .filter(el => isVisible(el) && !el.closest('nav, aside, bard-sidenav') && el.children.length <= 10 && (el.innerText || '').length <= 360);
+  const card = cards.find(el => String(el.innerText || '').split('\n')[0].trim().toLowerCase() === target);
+  if (!card) return JSON.stringify({{ ok: false, error: 'MCP app card not found: ' + target }});
+  const btn = card.querySelector('button[aria-label*="移除"], button[aria-label*="删除"], button[aria-label*="remove" i], button[aria-label*="delete" i], button[aria-label*="更多"], button[aria-label*="more" i]')
+    || Array.from(card.querySelectorAll('button')).pop();
+  if (!btn) return JSON.stringify({{ ok: false, error: 'action button not found on MCP card' }});
+  clickMouse(btn);
+  return JSON.stringify({{ ok: true }});
 }})()"#
     )
 }

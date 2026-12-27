@@ -115,32 +115,84 @@ impl TaskMode {
     }
 }
 
-/// Map a requested Gemini Web model alias (e.g. `neon`, `helium`, `pro`, `flash`)
-/// to candidate UI labels shown in the composer model selector dropdown.
+/// Map a requested Gemini Web model alias (e.g. `neon`, `helium`, `highest`, `pro`, `flash`)
+/// to candidate UI labels ordered with higher-tier variants first.
 pub fn model_candidate_labels(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     match trimmed.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-        "auto" | "default" => Vec::new(),
-        "neon" | "氖" | "frontend" | "ui" => vec!["Neon", "氖"]
+        "auto" | "default" | "keep" => Vec::new(),
+        "neon" | "neon_high" | "氖" | "氖高" | "frontend" | "ui" => vec![
+            "Neon High",
+            "氖 高",
+            "氖高",
+            "Neon Pro",
+            "Neon",
+            "氖",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        "neon_xhigh" | "氖超高" => vec![
+            "Neon XHigh",
+            "氖 超高",
+            "Neon High",
+            "氖 高",
+            "Neon",
+            "氖",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        "helium" | "helium_high" | "氦" | "氦高" | "he" | "backend" => vec![
+            "Helium High",
+            "氦 高",
+            "氦高",
+            "Helium Pro",
+            "Helium",
+            "氦",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        "helium_xhigh" | "氦超高" => vec![
+            "Helium XHigh",
+            "氦 超高",
+            "Helium High",
+            "氦 高",
+            "Helium",
+            "氦",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        "highest" | "best" | "max" | "high" | "ultra" | "pro_high" => vec![
+            "Ultra",
+            "Pro High",
+            "氦 高",
+            "氖 高",
+            "3 Pro",
+            "2.5 Pro",
+            "Pro",
+            "Thinking",
+            "深度思考",
+            "氦",
+            "氖",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        "hydrogen" | "氢" => vec!["Hydrogen High", "氢 高", "Hydrogen", "氢"]
             .into_iter()
             .map(String::from)
             .collect(),
-        "helium" | "氦" | "he" | "backend" => vec!["Helium", "氦"]
+        "carbon" | "碳" => vec!["Carbon High", "碳 高", "Carbon", "碳"]
             .into_iter()
             .map(String::from)
             .collect(),
-        "hydrogen" | "氢" => vec!["Hydrogen", "氢"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        "carbon" | "碳" => vec!["Carbon", "碳"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        "pro" => vec!["Pro", "2.5 Pro", "3 Pro", "高级"]
+        "pro" => vec!["3 Pro", "2.5 Pro", "Pro High", "Pro", "高级", "氦 高", "氖 高"]
             .into_iter()
             .map(String::from)
             .collect(),
@@ -156,9 +208,10 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
     }
 }
 
-/// Suggest the best Gemini Web model family for a subtask prompt:
-/// - `neon`: stronger at frontend, UI, CSS, SVG, layout, visual design
-/// - `helium`: stronger at backend, Rust/systems, algorithms, architecture, concurrency
+/// Suggest the best high-tier Gemini Web model family for a subtask prompt:
+/// - `neon`: stronger at frontend, UI, CSS, SVG, layout, visual design (prefers Neon High / 氖 高)
+/// - `helium`: stronger at backend, Rust/systems, algorithms, architecture, concurrency (prefers Helium High / 氦 高)
+/// - `highest`: high-tier default for general/mixed tasks since Gemini Web quota is abundant
 pub fn recommend_model_for_prompt(prompt: &str) -> (&'static str, &'static str) {
     let lower = prompt.to_ascii_lowercase();
     let frontend_cues = [
@@ -182,12 +235,154 @@ pub fn recommend_model_for_prompt(prompt: &str) -> (&'static str, &'static str) 
         .filter(|c| lower.contains(*c) || prompt.contains(*c))
         .count();
     if fe_score > be_score {
-        ("neon", "frontend/UI/visual strength")
+        ("neon", "frontend/UI/visual strength (prefers Neon High / 氖 高)")
     } else if be_score > fe_score {
-        ("helium", "backend/systems/reasoning strength")
+        ("helium", "backend/systems/reasoning strength (prefers Helium High / 氦 高)")
     } else {
-        ("auto", "general task (keep current model or specify neon/helium)")
+        ("highest", "high-tier default (prefers Helium High / Neon High / Pro; quota is abundant)")
     }
+}
+
+/// Resolve the effective model selector to switch to on Gemini Web.
+/// - Explicit `"auto"` / `"default"` / `"keep"` disables switching.
+/// - `"auto_high"` routes to `neon` (frontend), `helium` (backend), or `highest` (general).
+pub fn resolve_effective_model(
+    requested: Option<&str>,
+    default_model: Option<&str>,
+    prompt: &str,
+) -> Option<String> {
+    let raw = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_model.map(str::trim).filter(|s| !s.is_empty()))?;
+    match raw.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "auto" | "default" | "keep" => None,
+        "auto_high" => Some(recommend_model_for_prompt(prompt).0.to_string()),
+        _ => Some(raw.to_string()),
+    }
+}
+
+/// Normalize a list of Gemini Web skill names (trim, strip leading `@`, deduplicate).
+pub fn normalize_skill_names(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let s = item.trim().trim_start_matches('@').trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(s)) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn default_true_model() -> bool {
+    true
+}
+
+/// Result of attempting to invoke a Gemini Web skill via `@skill_name` inside the composer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillInvokeResult {
+    pub skill: String,
+    pub applied: bool,
+    pub method: String,
+    #[serde(default)]
+    pub matched_label: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Entry scraped from `https://gemini.google.com/customize/skills`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiWebSkill {
+    pub name: String,
+    pub description: String,
+    pub installed: bool,
+    pub section: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// Request to create (manually or by upload) a Gemini Web skill via the Customize Skills editor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSkillRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub upload_path: Option<PathBuf>,
+    #[serde(default)]
+    pub editor_url: Option<String>,
+    #[serde(default = "default_true_model")]
+    pub save: bool,
+}
+
+/// Outcome of creating a Gemini Web skill.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSkillResult {
+    pub ok: bool,
+    pub applied: bool,
+    pub saved: bool,
+    pub verified_in_list: bool,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub editor_fields_found: Vec<String>,
+    #[serde(default)]
+    pub available_buttons: Vec<String>,
+    pub diagnostic_note: String,
+}
+
+/// Entry scraped from Gemini Web Customize -> Connected Apps (`关联应用`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiWebMcpApp {
+    pub name: String,
+    pub description: String,
+    pub connected: bool,
+    pub is_custom: bool,
+    #[serde(default)]
+    pub server_url: Option<String>,
+    pub section: String,
+}
+
+/// Request to add a custom remote HTTPS MCP server inside Gemini Web Connected Apps.
+/// Secret fields (`client_secret`, `bearer_token`) are never logged or echoed back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddWebMcpRequest {
+    pub server_url: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub apps_url: Option<String>,
+    #[serde(default = "default_true_model")]
+    pub open_for_oauth: bool,
+}
+
+/// Outcome of attempting to add a custom MCP server on Gemini Web.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddWebMcpResult {
+    pub ok: bool,
+    pub applied: bool,
+    pub oauth_required: bool,
+    pub url: String,
+    #[serde(default)]
+    pub matched_fields: Vec<String>,
+    #[serde(default)]
+    pub available_buttons: Vec<String>,
+    pub diagnostic_note: String,
 }
 
 /// Controls whether large subtask output should be written to Google Drive and collected.
@@ -312,9 +507,12 @@ pub struct SubtaskSpec {
     pub prompt: String,
     #[serde(default)]
     pub task_mode: Option<String>,
-    /// Optional Gemini Web model selector (e.g. `neon`, `helium`, `hydrogen`, `carbon`, `pro`, `flash`, `thinking`, or custom label).
+    /// Optional Gemini Web model selector (e.g. `auto_high`, `neon`, `helium`, `highest`, `hydrogen`, `carbon`, `pro`, `flash`, `thinking`, or custom label).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional Gemini Web skill names invoked via `@skill_name` before the prompt text.
+    #[serde(default)]
+    pub skills: Vec<String>,
     #[serde(default)]
     pub keep_context: Option<bool>,
     #[serde(default)]
@@ -364,6 +562,8 @@ pub struct ConversationTurn {
     #[serde(default)]
     pub attachment_results: Vec<AttachmentResult>,
     #[serde(default)]
+    pub skill_results: Vec<SkillInvokeResult>,
+    #[serde(default)]
     pub detected_drive_urls: Vec<String>,
     #[serde(default)]
     pub artifact_path: Option<PathBuf>,
@@ -411,6 +611,8 @@ pub struct ConversationRecord {
     pub task_mode: TaskMode,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
     pub humanize_mode: HumanizeMode,
     pub typing_preset: TypingPreset,
     pub drive_output: DriveOutputMode,
@@ -440,6 +642,8 @@ pub struct ConversationRecord {
     pub attachments: Vec<AttachmentSpec>,
     #[serde(default)]
     pub attachment_results: Vec<AttachmentResult>,
+    #[serde(default)]
+    pub skill_results: Vec<SkillInvokeResult>,
     pub pending_followup: Option<PendingFollowup>,
     pub turns: Vec<ConversationTurn>,
     pub latest_response: String,
@@ -473,6 +677,8 @@ pub struct PendingFollowup {
     pub drive_folder_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<AttachmentSpec>,
 }
@@ -532,6 +738,8 @@ pub struct ConversationSummary {
     pub task_mode: TaskMode,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
     pub depends_on: Vec<String>,
     pub gemini_url: String,
     pub remote_chat_id: Option<String>,
@@ -553,6 +761,8 @@ pub struct ConversationSummary {
     pub model_applied: Option<bool>,
     #[serde(default)]
     pub model_note: Option<String>,
+    #[serde(default)]
+    pub skill_results: Vec<SkillInvokeResult>,
     pub crash_count: u32,
     pub retry_count: u32,
     pub error: Option<String>,
@@ -571,6 +781,7 @@ impl From<&ConversationRecord> for ConversationSummary {
             state: r.state,
             task_mode: r.task_mode.clone(),
             model: r.model.clone(),
+            skills: r.skills.clone(),
             depends_on: r.depends_on.clone(),
             gemini_url: r.gemini_url.clone(),
             remote_chat_id: r.remote_chat_id.clone(),
@@ -589,6 +800,7 @@ impl From<&ConversationRecord> for ConversationSummary {
             mode_note: r.mode_note.clone(),
             model_applied: r.model_applied,
             model_note: r.model_note.clone(),
+            skill_results: r.skill_results.clone(),
             crash_count: r.crash_count,
             retry_count: r.retry_count,
             error: r.error.clone(),
@@ -610,6 +822,7 @@ pub struct DashboardSnapshot {
     pub active_conv_id: Option<String>,
     pub live_slots_used: usize,
     pub max_concurrency: usize,
+    pub max_concurrency_cap: usize,
     pub total_conversations: usize,
     pub kept_conversations: usize,
     pub deleted_conversations: usize,
@@ -655,6 +868,7 @@ pub struct HealthSummary {
     pub active_conv_id: Option<String>,
     pub live_slots_used: usize,
     pub max_concurrency: usize,
+    pub max_concurrency_cap: usize,
     pub total_conversations: usize,
     pub kept_conversations: usize,
     pub deleted_conversations: usize,

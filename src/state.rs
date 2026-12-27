@@ -5,7 +5,7 @@ use crate::models::{
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_EVENTS: usize = 400;
 
@@ -51,8 +52,9 @@ struct Inner {
 #[derive(Clone)]
 pub struct AppStore {
     inner: Arc<RwLock<Inner>>,
-    persist_lock: Arc<parking_lot::Mutex<()>>,
+    persist_lock: Arc<Mutex<()>>,
     revision: Arc<AtomicU64>,
+    rev_notify: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl AppStore {
@@ -112,8 +114,9 @@ impl AppStore {
                 visible_tabs: 0,
                 driver_kind: driver_kind.into(),
             })),
-            persist_lock: Arc::new(parking_lot::Mutex::new(())),
+            persist_lock: Arc::new(Mutex::new(())),
             revision: Arc::new(AtomicU64::new(1)),
+            rev_notify: Arc::new((Mutex::new(1), Condvar::new())),
         };
         store.log("info", "core", None, "Gemini Web MCP store initialized");
         Ok(store)
@@ -124,7 +127,21 @@ impl AppStore {
     }
 
     fn bump_revision(&self) {
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        let next = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let (lock, cvar) = &*self.rev_notify;
+        *lock.lock() = next;
+        cvar.notify_all();
+    }
+
+    /// Sleep until store revision advances past `seen` or `max_wait` elapses.
+    /// Allows `wait_for_conversation` / `wait_for_batch` to return immediately on completion.
+    pub fn wait_revision_since(&self, seen: u64, max_wait: Duration) -> u64 {
+        let (lock, cvar) = &*self.rev_notify;
+        let mut guard = lock.lock();
+        if *guard == seen {
+            cvar.wait_for(&mut guard, max_wait);
+        }
+        *guard
     }
 
     pub fn config(&self) -> AppConfig {
@@ -716,6 +733,7 @@ impl AppStore {
             active_conv_id: g.active_conv_id.clone(),
             live_slots_used,
             max_concurrency: g.config.max_concurrency,
+            max_concurrency_cap: crate::config::MAX_CONCURRENCY_CAP,
             total_conversations: g.conversations.len(),
             kept_conversations,
             deleted_conversations,
@@ -776,6 +794,7 @@ impl AppStore {
             active_conv_id: g.active_conv_id.clone(),
             live_slots_used,
             max_concurrency: g.config.max_concurrency,
+            max_concurrency_cap: crate::config::MAX_CONCURRENCY_CAP,
             total_conversations: g.conversations.len(),
             kept_conversations,
             deleted_conversations,

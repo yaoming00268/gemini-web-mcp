@@ -181,6 +181,7 @@ impl Scheduler {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .or_else(|| cfg.default_model.clone()),
+            skills: crate::models::normalize_skill_names(&spec.skills),
             humanize_mode: spec.humanize_mode.unwrap_or(cfg.default_humanize_mode),
             typing_preset: spec.typing_preset.unwrap_or(cfg.typing_profile.preset),
             drive_output: spec.drive_output.unwrap_or(DriveOutputMode::Auto),
@@ -201,6 +202,7 @@ impl Scheduler {
             sent_prompt: String::new(),
             attachments: spec.attachments,
             attachment_results: Vec::new(),
+            skill_results: Vec::new(),
             pending_followup: None,
             turns: Vec::new(),
             latest_response: String::new(),
@@ -282,6 +284,7 @@ impl Scheduler {
         drive_output: Option<DriveOutputMode>,
         drive_folder_id: Option<String>,
         model: Option<String>,
+        skills: Vec<String>,
         attachments: Vec<crate::models::AttachmentSpec>,
     ) -> Result<ConversationRecord> {
         let prompt = prompt.trim().to_string();
@@ -318,6 +321,7 @@ impl Scheduler {
                     drive_output: drive_output.unwrap_or(c.drive_output),
                     drive_folder_id: drive_folder_id.or_else(|| c.drive_folder_id.clone()),
                     model,
+                    skills: crate::models::normalize_skill_names(&skills),
                     attachments: attachments.clone(),
                 });
                 c.state = if launch_now {
@@ -522,6 +526,7 @@ impl Scheduler {
     pub fn wait_for_conversation(&self, conv_id: &str, timeout_secs: u64) -> Result<ConversationRecord> {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
         loop {
+            let rev = self.store.revision();
             let rec = self
                 .store
                 .get_conversation(conv_id)
@@ -529,32 +534,39 @@ impl Scheduler {
             if rec.state.is_terminal() {
                 return Ok(rec);
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Ok(rec);
             }
-            thread::sleep(if self.driver.real_delays() {
-                Duration::from_millis(350)
+            let remaining = deadline - now;
+            let max_sleep = if self.driver.real_delays() {
+                remaining.min(Duration::from_millis(500))
             } else {
-                Duration::from_millis(15)
-            });
+                remaining.min(Duration::from_millis(15))
+            };
+            self.store.wait_revision_since(rev, max_sleep);
         }
     }
 
     pub fn wait_for_batch(&self, parent_task_id: &str, timeout_secs: u64) -> Vec<ConversationRecord> {
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
         loop {
+            let rev = self.store.revision();
             let list = self.store.list_conversations(Some(parent_task_id), None);
             if list.is_empty() || list.iter().all(|c| c.state.is_terminal()) {
                 return list;
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return list;
             }
-            thread::sleep(if self.driver.real_delays() {
-                Duration::from_millis(400)
+            let remaining = deadline - now;
+            let max_sleep = if self.driver.real_delays() {
+                remaining.min(Duration::from_millis(500))
             } else {
-                Duration::from_millis(15)
-            });
+                remaining.min(Duration::from_millis(15))
+            };
+            self.store.wait_revision_since(rev, max_sleep);
         }
     }
 
@@ -687,8 +699,8 @@ impl Scheduler {
             (rec.mode_applied.unwrap_or(true), rec.mode_note.clone())
         };
 
-        // 3b. Prepare prompt text + optional model selection.
-        let (mut raw_prompt, h_mode, t_preset, drive_mode, drive_folder, turn_model, turn_attachments) =
+        // 3b. Prepare prompt text + optional model selection + optional @skills.
+        let (mut raw_prompt, h_mode, t_preset, drive_mode, drive_folder, turn_model, turn_skills, turn_attachments) =
             if is_followup {
                 match rec.pending_followup.clone() {
                     Some(pf) => (
@@ -698,6 +710,7 @@ impl Scheduler {
                         pf.drive_output,
                         pf.drive_folder_id,
                         pf.model,
+                        pf.skills,
                         pf.attachments,
                     ),
                     None => {
@@ -720,15 +733,17 @@ impl Scheduler {
                     rec.drive_output,
                     rec.drive_folder_id.clone(),
                     rec.model.clone(),
+                    rec.skills.clone(),
                     rec.attachments.clone(),
                 )
             };
 
-        let (model_applied, model_note) = if let Some(ref req_model) = turn_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"))
-        {
+        let resolved_model = crate::models::resolve_effective_model(
+            turn_model.as_deref(),
+            cfg.default_model.as_deref(),
+            &raw_prompt,
+        );
+        let (model_applied, model_note) = if let Some(ref req_model) = resolved_model {
             match self.driver.switch_model(conv_id, &cfg.selectors, req_model) {
                 Ok(rep) => {
                     self.store.log(
@@ -795,14 +810,61 @@ impl Scheduler {
             c.drive_artifact_tag = humanized.drive_artifact_tag.clone();
             c.mode_applied = Some(mode_applied);
             c.mode_note = mode_note.clone();
+            if model_applied.is_some() {
+                c.model_applied = model_applied;
+                c.model_note = model_note.clone();
+            }
             c.typing_telemetry = Some(plan.telemetry.clone());
         });
 
-        // 5. Execute human-like typing schedule step by step.
+        // 5. Focus composer (clears stale draft), invoke any @skills FIRST, then type/paste prompt.
         if let Err(e) = self.driver.focus_input(conv_id, &cfg.selectors) {
             self.mark_crash_or_fail(conv_id, format!("failed to focus input: {e}"));
             return;
         }
+        let mut skill_results: Vec<crate::models::SkillInvokeResult> = Vec::new();
+        let norm_skills = crate::models::normalize_skill_names(&turn_skills);
+        if !norm_skills.is_empty() {
+            for sk in &norm_skills {
+                match self.driver.invoke_skill(conv_id, &cfg.selectors, sk) {
+                    Ok(res) => {
+                        self.store.log(
+                            if res.applied { "info" } else { "warn" },
+                            "skill",
+                            Some(conv_id),
+                            format!(
+                                "Skill '@{}' => applied={} method={} ({})",
+                                res.skill,
+                                res.applied,
+                                res.method,
+                                res.note.as_deref().unwrap_or("")
+                            ),
+                        );
+                        skill_results.push(res);
+                    }
+                    Err(e) => {
+                        self.store.log(
+                            "warn",
+                            "skill",
+                            Some(conv_id),
+                            format!("Skill '@{sk}' error: {e}"),
+                        );
+                        skill_results.push(crate::models::SkillInvokeResult {
+                            skill: sk.clone(),
+                            applied: false,
+                            method: "error".to_string(),
+                            matched_label: None,
+                            note: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+            let _ = self.driver.append_composer_separator(conv_id, &cfg.selectors);
+            let _ = self.store.update_conversation(conv_id, |c| {
+                c.skill_results = skill_results.clone();
+            });
+        }
+        let has_skill_chip = skill_results.iter().any(|s| s.applied);
         let typing_start = Instant::now();
         for step in &plan.steps {
             if matches!(step, TypingStep::Submit) {
@@ -837,10 +899,32 @@ impl Scheduler {
         plan.telemetry.actual_duration_ms = typing_start.elapsed().as_millis() as u64;
 
         // Verify composer matches target text before pressing Send (guards against rich-editor quirks).
+        // When an interactive `@skill` mention chip is present, NEVER call destructive `sync_input_exact`.
         if let Ok(actual) = self.driver.read_input_text(conv_id, &cfg.selectors) {
             let norm_a = actual.replace("\r\n", "\n").trim().to_string();
             let norm_e = plan.target_text.replace("\r\n", "\n").trim().to_string();
-            if norm_a != norm_e {
+            if has_skill_chip || !skill_results.is_empty() {
+                if !norm_e.is_empty() && !norm_a.contains(&norm_e) {
+                    let _ = self.driver.append_composer_separator(conv_id, &cfg.selectors);
+                    if let Err(e) = self.driver.run_typing_step(
+                        conv_id,
+                        &cfg.selectors,
+                        &TypingStep::PasteText {
+                            text: plan.target_text.clone(),
+                            delay_ms: 0,
+                        },
+                    ) {
+                        self.mark_crash_or_fail(conv_id, format!("non-destructive prompt append failed: {e}"));
+                        return;
+                    }
+                    self.store.log(
+                        "warn",
+                        "typing",
+                        Some(conv_id),
+                        "Prompt text missing after @skill chip; appended via PasteText without clearing chip",
+                    );
+                }
+            } else if norm_a != norm_e {
                 match self.driver.sync_input_exact(conv_id, &cfg.selectors, &plan.target_text) {
                     Ok(()) => self.store.log(
                         "warn",
@@ -1103,6 +1187,7 @@ impl Scheduler {
             typo_corrections: plan.telemetry.typo_corrections,
             ime_chunks: plan.telemetry.ime_chunks,
             attachment_results: attachment_results.clone(),
+            skill_results: skill_results.clone(),
             detected_drive_urls: links.clone(),
             artifact_path: Some(artifact_path.clone()),
             timestamp: Utc::now(),

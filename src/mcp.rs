@@ -60,7 +60,12 @@ pub fn tool_definitions() -> Value {
                 "parent_task_id": { "type": "string" },
                 "subtask_id": { "type": "string" },
                 "task_mode": { "type": "string", "description": "default | fast | flash | thinking | pro | task | agent | deep_research | canvas (task = composer 对话/任务 toggle, distinct from sidebar agent)" },
-                "model": { "type": "string", "description": "Optional Gemini Web model service selector: auto | neon (stronger frontend/UI/CSS/SVG) | helium (stronger backend/Rust/systems/algorithms) | hydrogen | carbon | pro | flash | thinking | or exact UI label." },
+                "model": { "type": "string", "description": "Gemini Web high-tier model selector (default config is auto_high): auto_high | highest | neon (Neon High/氖 高, frontend/UI/CSS/SVG) | helium (Helium High/氦 高, backend/Rust/systems/algorithms) | neon_xhigh | helium_xhigh | hydrogen | carbon | pro | flash | thinking | auto (keep current) | or exact UI label." },
+                "skills": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional Gemini Web skill names to invoke via @skill_name before pasting the prompt (e.g. [\"clean-coder\", \"技巧\"])."
+                },
                 "keep_context": { "type": "boolean", "description": "Agent decides whether to keep remote chat context for follow-ups." },
                 "auto_delete_on_collect": { "type": "boolean" },
                 "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
@@ -109,7 +114,8 @@ pub fn tool_definitions() -> Value {
                             "title": { "type": "string" },
                             "prompt": { "type": "string" },
                             "task_mode": { "type": "string" },
-                            "model": { "type": "string", "description": "auto | neon (frontend/UI) | helium (backend/systems) | pro | flash | thinking | custom label" },
+                            "model": { "type": "string", "description": "auto_high | highest | neon (Neon High/UI) | helium (Helium High/backend) | pro | flash | thinking | auto | custom label" },
+                            "skills": { "type": "array", "items": { "type": "string" }, "description": "Optional Gemini Web skill names invoked via @skill_name." },
                             "keep_context": { "type": "boolean" },
                             "auto_delete_on_collect": { "type": "boolean" },
                             "humanize_mode": { "type": "string", "enum": ["none", "light", "natural"] },
@@ -171,13 +177,13 @@ pub fn tool_definitions() -> Value {
     }));
     tools.push(json!({
         "name": "gemini_wait_for_conversation",
-        "description": "Wait for a conversation (conv_id) or batch (parent_task_id) to reach a terminal state. Server caps each blocking wait at 55s to avoid MCP 180s client timeouts. IMPORTANT: When next_action='poll_wait' and fallback.fallback_recommended=false, keep polling instead of rewriting locally — waiting for Gemini Web saves far more output tokens than regenerating locally.",
+        "description": "Wait for a conversation (conv_id) or batch (parent_task_id) to reach a terminal state. Returns IMMEDIATELY the instant a task completes (zero wasted tail wait). Coding/analysis Task runs commonly take 3–5 minutes, so default timeout_secs is 240 (server cap configurable up to 600, default 300) — avoid wasteful 55s micro-polls. Emits MCP notifications/progress when progressToken is provided. When next_action='poll_wait' and fallback.fallback_recommended=false, keep waiting instead of rewriting locally.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conv_id": { "type": "string" },
                 "parent_task_id": { "type": "string" },
-                "timeout_secs": { "type": "integer", "minimum": 1, "default": 55 },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "default": 240 },
                 "include_details": { "type": "boolean", "default": false }
             }
         }
@@ -194,7 +200,8 @@ pub fn tool_definitions() -> Value {
                 "keep_context": { "type": "boolean" },
                 "drive_output": { "type": "string", "enum": ["off", "auto", "force"] },
                 "drive_folder_id": { "type": "string" },
-                "model": { "type": "string", "description": "Optional model override for this follow-up (e.g. neon, helium)." },
+                "model": { "type": "string", "description": "Optional model override for this follow-up (e.g. auto_high, highest, neon, helium)." },
+                "skills": { "type": "array", "items": { "type": "string" }, "description": "Optional Gemini Web skill names invoked via @skill_name." },
                 "include_details": { "type": "boolean", "default": false },
                 "attachments": {
                     "type": "array",
@@ -265,10 +272,92 @@ pub fn tool_definitions() -> Value {
     }));
     tools.push(json!({
         "name": "gemini_probe_dom",
-        "description": "Inspect the active or specified Gemini Web tab for login state, CAPTCHA/rate-limit banners, matched selectors, and live URL.",
+        "description": "Inspect the active or specified Gemini Web tab (or any transient https://gemini.google.com/* url like /usage or /customize/skills?skillEditor) for login state, CAPTCHA/rate-limit banners, matched selectors, and live URL.",
         "inputSchema": {
             "type": "object",
-            "properties": { "conv_id": { "type": "string" } }
+            "properties": {
+                "conv_id": { "type": "string" },
+                "url": { "type": "string", "description": "Optional https://gemini.google.com/* URL to probe in a transient tab." }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_list_skills",
+        "description": "List Gemini Web Skills from https://gemini.google.com/customize/skills (installed and available sections).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Optional case-insensitive filter against skill name/description." },
+                "installed_only": { "type": "boolean", "default": false }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_create_skill",
+        "description": "Create a Gemini Web Skill via https://gemini.google.com/customize/skills?skillEditor (manual editor or file upload). Defaults to save=true and verifies presence in the skill list; pass save=false to leave the pre-filled editor open for manual review.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "instructions": { "type": "string" },
+                "upload_path": { "type": "string", "description": "Optional local SKILL.md or archive path for the Upload flow." },
+                "editor_url": { "type": "string", "description": "Optional https://gemini.google.com/* editor URL override." },
+                "save": { "type": "boolean", "default": true }
+            },
+            "required": ["name"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_delete_skill",
+        "description": "Delete a Gemini Web Skill by exact name from https://gemini.google.com/customize/skills.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" }
+            },
+            "required": ["name"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_list_web_mcps",
+        "description": "List Gemini Web Connected Apps / custom remote MCP servers from Customize -> Connected Apps (关联应用).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "apps_url": { "type": "string", "description": "Optional https://gemini.google.com/* Connected Apps URL override." }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_add_web_mcp",
+        "description": "Add a custom remote HTTPS MCP server in Gemini Web Customize -> Connected Apps (关联应用). Secrets (client_secret, bearer_token) are never logged or returned. Opens the browser tab for user OAuth/consent approval when required.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_url": { "type": "string", "description": "Public HTTPS MCP server endpoint URL (Streamable HTTP)." },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "auth_type": { "type": "string", "enum": ["none", "oauth", "bearer"] },
+                "client_id": { "type": "string" },
+                "client_secret": { "type": "string" },
+                "bearer_token": { "type": "string" },
+                "apps_url": { "type": "string" },
+                "open_for_oauth": { "type": "boolean", "default": true }
+            },
+            "required": ["server_url"]
+        }
+    }));
+    tools.push(json!({
+        "name": "gemini_remove_web_mcp",
+        "description": "Remove or disconnect a custom MCP app by name from Gemini Web Customize -> Connected Apps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "apps_url": { "type": "string" }
+            },
+            "required": ["name"]
         }
     }));
     tools.push(json!({
@@ -302,7 +391,7 @@ pub fn tool_definitions() -> Value {
     }));
     tools.push(json!({
         "name": "gemini_update_config",
-        "description": "Update runtime configuration (max_concurrency, default_task_mode, default_humanize_mode, typing_preset, base_cpm, typo_prob, drive settings, selector overrides).",
+        "description": "Update runtime configuration (max_concurrency 1..12, default_model, default_wait_timeout_secs, max_sync_wait_secs, default_timeout_secs, default_task_mode, default_humanize_mode, typing_preset, base_cpm, typo_prob, drive settings, selector overrides).",
         "inputSchema": { "type": "object", "additionalProperties": true }
     }));
     Value::Array(tools)
@@ -359,7 +448,7 @@ pub fn run_stdio_server(cfg: AppConfig, allow_autostart: bool) -> Result<()> {
                             "name": "gemini-web-mcp",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Token-saving delegation strategy: (1) Output tokens cost far more than input tokens, so proactively delegate substantial code, UI, refactoring, and doc subtasks to Gemini Web Task mode (task_mode='task', drive_output='force' or 'auto', with source attachments). (2) Pick the model intentionally: use model='neon' for frontend/UI/CSS/SVG/visual work and model='helium' for backend/Rust/systems/algorithms/architecture work. (3) Be patient and harvest outputs: when gemini_wait_for_conversation returns next_action='poll_wait' with fallback.fallback_recommended=false, keep polling instead of writing the deliverable locally. Only fall back locally on real errors or fallback_recommended=true. (4) Background worker WebViews do not render UI when hidden, so parallel workers stay lightweight."
+                        "instructions": "Abundant-quota high-tier delegation strategy: (1) Gemini Web quota is abundant and output tokens cost far more locally, so aggressively delegate substantial code, UI, refactoring, analysis, and doc subtasks to Gemini Web Task mode (task_mode='task', drive_output='force' or 'auto', with source attachments). (2) Default to higher-tier models: default_model='auto_high' picks neon (Neon High/氖 高) for frontend/UI/CSS/SVG, helium (Helium High/氦 高) for backend/Rust/systems/algorithms, and highest (Ultra/Pro High/氦 高/氖 高) for general tasks. Default concurrency is 6 (max 12). (3) Wait generously and avoid short micro-polls: coding/analysis Task runs commonly take 3–5 minutes; pass timeout_secs=240..300 to gemini_wait_for_conversation (returns IMMEDIATELY on completion and emits notifications/progress when progressToken is present). Only fall back locally on real errors or fallback_recommended=true. (4) Use skills=['name'] to invoke Gemini Web skills via @name, gemini_list_skills/gemini_create_skill/gemini_delete_skill to manage skills, and gemini_list_web_mcps/gemini_add_web_mcp/gemini_remove_web_mcp for custom Web MCP servers."
                     }
                 })
             }
@@ -382,7 +471,18 @@ pub fn run_stdio_server(cfg: AppConfig, allow_autostart: bool) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match dispatch_tool_call(&cfg, allow_autostart, name, &args) {
+                let progress_token = params
+                    .get("_meta")
+                    .and_then(|m| m.get("progressToken"))
+                    .cloned();
+                match dispatch_tool_call_with_progress(
+                    &cfg,
+                    allow_autostart,
+                    name,
+                    &args,
+                    progress_token,
+                    &mut out,
+                ) {
                     Ok(data) => {
                         let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
                         json!({
@@ -443,16 +543,31 @@ pub fn dispatch_tool_call(
                 "typing_presets": ["paste", "natural", "careful", "brisk", "stealth"],
                 "drive_output_modes": ["off", "auto", "force"],
                 "model_options": [
-                    { "key": "auto", "label": "保持当前模型" },
-                    { "key": "neon", "label": "Neon / 氖（推荐：前端、UI、CSS、SVG、视觉设计）" },
-                    { "key": "helium", "label": "Helium / 氦（推荐：后端、Rust、系统、算法、并发架构）" },
-                    { "key": "hydrogen", "label": "Hydrogen / 氢" },
-                    { "key": "carbon", "label": "Carbon / 碳" },
-                    { "key": "pro", "label": "Pro" },
+                    { "key": "auto_high", "label": "Auto High（默认推荐：前端→Neon High，后端→Helium High，通用→Highest）" },
+                    { "key": "highest", "label": "Highest / 最高阶（Ultra > Pro High > 氦 高 > 氖 高 > Pro）" },
+                    { "key": "neon", "label": "Neon High / 氖 高（推荐：前端、UI、CSS、SVG、视觉设计）" },
+                    { "key": "neon_xhigh", "label": "Neon XHigh / 氖 超高" },
+                    { "key": "helium", "label": "Helium High / 氦 高（推荐：后端、Rust、系统、算法、并发架构）" },
+                    { "key": "helium_xhigh", "label": "Helium XHigh / 氦 超高" },
+                    { "key": "auto", "label": "保持当前模型（不切换）" },
+                    { "key": "hydrogen", "label": "Hydrogen High / 氢 高" },
+                    { "key": "carbon", "label": "Carbon High / 碳 高" },
+                    { "key": "pro", "label": "Pro（3 Pro / 2.5 Pro / 高级）" },
                     { "key": "flash", "label": "Flash" },
                     { "key": "thinking", "label": "Thinking" }
                 ],
-                "delegation_policy": "Proactively delegate substantial coding/UI/doc subtasks (with attachments + drive_output='force'/'auto'). Choose neon for frontend/UI and helium for backend/systems. Keep polling while next_action='poll_wait' and fallback_recommended=false instead of rewriting locally."
+                "wait_defaults": {
+                    "default_wait_timeout_secs": cfg.default_wait_timeout_secs,
+                    "max_sync_wait_secs": cfg.max_sync_wait_secs,
+                    "hard_max_sync_wait_secs": crate::config::HARD_MAX_SYNC_WAIT_SECS,
+                    "early_return": true,
+                    "progress_notifications": true
+                },
+                "concurrency_defaults": {
+                    "max_concurrency": cfg.max_concurrency,
+                    "max_concurrency_cap": crate::config::MAX_CONCURRENCY_CAP
+                },
+                "delegation_policy": "Gemini Web quota is abundant — aggressively delegate coding/UI/analysis subtasks with high-tier models (auto_high/neon/helium/highest), default concurrency 6 (cap 12), and 240–300s waits (instant early return on completion). Invoke skills with skills=['name'] (@name) and manage them via gemini_list_skills / gemini_create_skill / gemini_delete_skill."
             }));
         }
         "gemini_preview_humanize" => {
@@ -722,10 +837,94 @@ pub fn dispatch_tool_call(
         "gemini_delete_conversation" => client.post("/api/delete", args),
         "gemini_focus_conversation" => client.post("/api/focus", args),
         "gemini_probe_dom" => client.post("/api/probe", args),
+        "gemini_list_skills" => client.post("/api/skills/list", args),
+        "gemini_create_skill" => client.post("/api/skills/create", args),
+        "gemini_delete_skill" => client.post("/api/skills/delete", args),
+        "gemini_list_web_mcps" => client.post("/api/web-mcp/list", args),
+        "gemini_add_web_mcp" => client.post("/api/web-mcp/add", args),
+        "gemini_remove_web_mcp" => client.post("/api/web-mcp/remove", args),
         "gemini_drive_list" => client.post("/api/drive/list", args),
         "gemini_drive_collect" => client.post("/api/drive/collect", args),
         "gemini_update_config" => client.post("/api/config", args),
         other => Err(anyhow::anyhow!("unknown tool: {other}")),
+    }
+}
+
+/// Slice long `gemini_wait_for_conversation` waits into 20s chunks when the MCP client supplies
+/// `_meta.progressToken`, emitting `notifications/progress` heartbeats while still returning
+/// immediately on task completion.
+pub fn dispatch_tool_call_with_progress<W: Write>(
+    cfg: &AppConfig,
+    allow_autostart: bool,
+    name: &str,
+    args: &Value,
+    progress_token: Option<Value>,
+    out: &mut W,
+) -> Result<Value> {
+    if name != "gemini_wait_for_conversation" || progress_token.is_none() {
+        return dispatch_tool_call(cfg, allow_autostart, name, args);
+    }
+    let token = progress_token.unwrap();
+    let client = connect_or_autostart(cfg, allow_autostart)?;
+    let requested = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(cfg.default_wait_timeout_secs);
+    let wait_cap = cfg
+        .max_sync_wait_secs
+        .clamp(30, crate::config::HARD_MAX_SYNC_WAIT_SECS);
+    let target_secs = requested.clamp(1, wait_cap);
+    let start = std::time::Instant::now();
+    const SLICE_SECS: u64 = 20;
+
+    loop {
+        let elapsed_secs = start.elapsed().as_secs_f64();
+        let remaining_secs = (target_secs as f64 - elapsed_secs).ceil().max(1.0) as u64;
+        let slice = remaining_secs.min(SLICE_SECS);
+        let mut slice_args = args.clone();
+        if let Some(obj) = slice_args.as_object_mut() {
+            obj.insert("timeout_secs".into(), json!(slice));
+        }
+        let mut resp = client.post("/api/wait", &slice_args)?;
+        let total_elapsed = start.elapsed().as_secs_f64();
+        let done = resp.get("completed").and_then(|v| v.as_bool()).unwrap_or(false)
+            || resp
+                .get("fallback")
+                .and_then(|f| f.get("fallback_recommended"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if done || total_elapsed >= target_secs as f64 {
+            if let Some(obj) = resp.as_object_mut() {
+                let rounded = (total_elapsed * 10.0).round() / 10.0;
+                obj.insert("requested_timeout_secs".into(), json!(requested));
+                obj.insert("timeout_cap_secs".into(), json!(wait_cap));
+                obj.insert("wait_capped".into(), json!(requested > wait_cap));
+                obj.insert("waited_secs".into(), json!(rounded));
+                obj.insert(
+                    "waited_timeout_secs".into(),
+                    json!(total_elapsed.round().min(wait_cap as f64) as u64),
+                );
+            }
+            return Ok(resp);
+        }
+        let progress_num = total_elapsed.round().min(target_secs as f64) as u64;
+        let live = resp
+            .get("progress")
+            .and_then(|p| p.get("live"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": token,
+                "progress": progress_num,
+                "total": target_secs,
+                "message": format!("Gemini Web working ({progress_num}s/{target_secs}s, live={live})")
+            }
+        });
+        let _ = writeln!(out, "{notif}");
+        let _ = out.flush();
     }
 }
 

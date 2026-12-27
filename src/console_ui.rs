@@ -338,7 +338,7 @@ CONSTRAINTS: 不要省略错误处理。</textarea></label>
         <div class="card">
           <div class="card-hdr"><div class="card-title">运行与防风控参数</div></div>
           <div class="grid-3">
-            <label class="fld">最大并行对话数 (1-8)<input id="sConc" type="number" min="1" max="8"/></label>
+            <label class="fld">最大并行对话数 (1-12)<input id="sConc" type="number" min="1" max="12"/></label>
             <label class="fld">基准打字速度 CPM<input id="sCpm" type="number" min="60" max="1200"/></label>
             <label class="fld">模拟误触纠错概率 (0-0.08)<input id="sTypo" type="number" step="0.005" min="0" max="0.08"/></label>
             <label class="fld">默认任务模式<input id="sMode"/></label>
@@ -571,7 +571,7 @@ function saveSettings() {
   sendIpc({
     type: 'update_config',
     patch: {
-      max_concurrency: parseNumOr('sConc', 3),
+      max_concurrency: parseNumOr('sConc', 6),
       base_cpm: parseNumOr('sCpm', 300),
       typo_prob: typoVal,
       default_task_mode: v('sMode') || 'task',
@@ -848,7 +848,11 @@ function render() {
 
 # 2. 本地 Skill 调用命令:
 gemini-web-mcp.exe cli status
-gemini-web-mcp.exe cli submit --prompt "整理架构对比" --mode task --wait
+gemini-web-mcp.exe cli submit --prompt "整理架构对比" --mode task --model auto_high --skill clean-coder --wait --timeout 240
+gemini-web-mcp.exe cli skills list
+gemini-web-mcp.exe cli skills create --name "my-skill" --description "规则说明" --instructions "..."
+gemini-web-mcp.exe cli web-mcp list
+gemini-web-mcp.exe cli web-mcp add --url "https://example.com/mcp" --name "my-mcp"
 gemini-web-mcp.exe cli batch --file subtasks.json --wait
 gemini-web-mcp.exe cli send <conv_id> --prompt "继续展开第三点" --wait
 gemini-web-mcp.exe cli policy <conv_id> --keep false

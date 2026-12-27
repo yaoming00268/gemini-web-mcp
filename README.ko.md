@@ -11,10 +11,11 @@
 1. **Gemini 웹 작업 모드, 모델 선택 & 고속 붙여넣기 입력**
    - `typing.rs`: 기본 `paste`(베지어 이동 + `ClipboardEvent('paste')` 전송, 약 1초)를 사용하며, 선택적 `natural` / `fast` / `careful` 입력 리듬(IME 청크, 오타 교정)도 그대로 지원합니다.
    - `humanizer.rs`: 코드 블록, 인라인 코드, URL을 원형 그대로 유지하는 `none` / `light` / `natural` 모드.
-   - `model` 명시 선택(프론트엔드/UI/SVG용 `neon`, 백엔드/Rust/시스템용 `helium`)과 `task`(`对话 | 任务` 토글, 사이드바 `/agent`와 분리), `agent`, `deep_research`, `canvas`, `thinking`, `pro`, `flash`, `fast`, `default` 이중언어 자동 전환을 지원합니다.
+   - 상위 티어 `model` 라우팅(기본 `auto_high`: 프론트엔드/UI/SVG는 `neon` → `Neon High`/`氖 高`, 백엔드/Rust/시스템은 `helium` → `Helium High`/`氦 高`, 일반 작업은 `highest`, `auto`는 현재 모델 유지)과 `task`(`对话 | 任务` 토글, 사이드바 `/agent`와 분리), `agent`, `deep_research`, `canvas`, `thinking`, `pro`, `flash`, `fast`, `default` 이중언어 자동 전환을 지원합니다.
+   - **Gemini Web 스킬(`@skill_name`) 및 커스텀 Web MCP**: `skills: [...]` 비파괴 멘션 호출, `gemini_list_skills` / `gemini_create_skill`(`?skillEditor` 또는 업로드) / `gemini_delete_skill`, 커스텀 HTTPS MCP 앱 관리(`gemini_list_web_mcps` / `gemini_add_web_mcp` / `gemini_remove_web_mcp`, 비밀값 로그/반환 금지), `gemini_probe_dom(url=...)`을 지원합니다.
    - 출력 수집은 정상 가시 DOM(코드 펜스 복원)과 정식 Google Drive 내보내기만 사용합니다.
 2. **병렬 DAG 스케줄링 & 크래시 방지 정리**
-   - `depends_on` 의존성 순서 제어(순환 감지·상위 출력 주입) 및 동시 실행 슬롯 제한(기본 `3`, 범위 `1–8`, 시작 지터 적용).
+   - `depends_on` 의존성 순서 제어(순환 감지·상위 출력 주입) 및 동시 실행 슬롯 제한(기본 `6`, 범위 `1–12`, 시작 지터 적용).
    - **원격 삭제 전 영구 저장**: 결과물을 로컬에 저장하고 SHA-256 검증을 마친 뒤에만 원격 대화를 삭제합니다.
    - **대화별 유지 정책은 에이전트가 결정**: `keep_context: false`(기본)는 수집 직후 원격 대화를 삭제해 브라우저 부하를 줄이고, `keep_context: true`는 실시간 `gemini_url`을 유지해 `gemini_send_followup`으로 후속 질문을 이어갈 수 있습니다. `gemini_set_context_policy` / `gemini_delete_conversation`으로 언제든 전환 가능합니다.
 3. **내장 Edge WebView2 브라우저(기본 헤드리스 데몬)**
@@ -27,7 +28,7 @@
    - 로컬 파일(`--attach`), 이미지(`--image`), WebView2로 가져온 Drive 파일(`--drive-file`), Drive 링크(`--drive-link`) 전송 지원. `ClipboardEvent('paste')`를 우선 시도하고 실패 시 `DragEvent('drop')` → `<input type="file">`로 자동 폴백합니다.
    - Gemini 응답 어디에 있든 Google Drive / Docs 링크(일반 URL, 공백 없는 한중일 문장, Markdown 링크, `<a href>`, `google.com/url?q=` 리디렉션, open shadow DOM)를 추출하며, 내보낼 수 없는 폴더 링크는 건너뜁니다.
    - `drive.rs`는 로컬 `gdrive` CLI(읽기 전용 우선, `empty-trash` 미호출)를 래핑하며 전역/TUN 프록시 없이 하위 프로세스에만 `drive.proxy`를 주입할 수 있습니다. 명시적 Drive/Docs URL·ID는 내장 WebView2 세션에서 직접 내보내기(`fetch_drive_via_webview`)도 지원합니다.
-   - `gemini_health`, `gemini_list_conversations`(기본 `limit=20`) 및 주요 변경 엔드포인트는 **기본적으로 요약만** 반환하며, `wait`는 최대 **55s**로 제한되고 실제 `waited_secs`, `timeout_cap_secs`, `next_action`, `fallback`을 반환합니다.
+   - `gemini_health`, `gemini_list_conversations`(기본 `limit=20`) 및 주요 변경 엔드포인트는 **기본적으로 요약만** 반환하며, `wait`는 기본 **240s**(기본 상한 **300s**, 최대 **600s**)로 완료 즉시 반환하고 `progressToken` 제공 시 MCP `notifications/progress`를 전송하며 실제 `waited_secs`, `timeout_cap_secs`, `next_action`, `fallback`을 반환합니다.
    - 성능 및 메모리 최적화: 숨겨진 WebView2 탭 GPU 렌더링 중지(`put_IsVisible(false)`), 창 숨김 시 콘솔 JSON 푸시 중지, `__drive__` 임시 탭 수집 후 자동 종료, `state.json` 컴팩트 JSON 및 변경 시에만 디스크 쓰기, 적응형 폴링 간격, 턴별 아티팩트(`<conv_id>_t<N>.md`), 비-Docs `/file/d/` 네이티브 WebView2 다운로드 및 오류 페이지 차단을 적용했습니다.
 
 ## 설치 방법

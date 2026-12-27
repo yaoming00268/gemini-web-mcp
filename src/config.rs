@@ -210,6 +210,20 @@ impl Default for DriveConfig {
     }
 }
 
+pub const DEFAULT_MAX_CONCURRENCY: usize = 6;
+pub const MAX_CONCURRENCY_CAP: usize = 12;
+pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 240;
+pub const DEFAULT_MAX_SYNC_WAIT_SECS: u64 = 300;
+pub const HARD_MAX_SYNC_WAIT_SECS: u64 = 600;
+
+fn default_wait_timeout_secs() -> u64 {
+    DEFAULT_WAIT_TIMEOUT_SECS
+}
+
+fn default_max_sync_wait_secs() -> u64 {
+    DEFAULT_MAX_SYNC_WAIT_SECS
+}
+
 /// Top-level persistent configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -229,6 +243,10 @@ pub struct AppConfig {
     pub default_auto_delete_on_collect: bool,
     pub response_stable_ms: u64,
     pub default_timeout_secs: u64,
+    #[serde(default = "default_wait_timeout_secs")]
+    pub default_wait_timeout_secs: u64,
+    #[serde(default = "default_max_sync_wait_secs")]
+    pub max_sync_wait_secs: u64,
     pub auto_start_gui: bool,
     /// When false (default), background/hidden worker WebViews stop GPU UI painting (`put_IsVisible(false)`).
     #[serde(default)]
@@ -256,16 +274,18 @@ impl Default for AppConfig {
             data_dir: base,
             profile_dir: profile,
             gemini_base_url: "https://gemini.google.com/app".to_string(),
-            max_concurrency: 3,
-            launch_stagger_ms: (1600, 4200),
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            launch_stagger_ms: (800, 2000),
             default_task_mode: "task".to_string(),
-            default_model: None,
+            default_model: Some("auto_high".to_string()),
             default_humanize_mode: HumanizeMode::Light,
             typing_profile: TypingProfile::default(),
             default_keep_context: false,
             default_auto_delete_on_collect: true,
             response_stable_ms: 2800,
-            default_timeout_secs: 300,
+            default_timeout_secs: 480,
+            default_wait_timeout_secs: DEFAULT_WAIT_TIMEOUT_SECS,
+            max_sync_wait_secs: DEFAULT_MAX_SYNC_WAIT_SECS,
             auto_start_gui: true,
             render_inactive_tabs: false,
             pause_console_ui_when_hidden: true,
@@ -380,7 +400,7 @@ impl AppConfig {
 
     /// Enforce safe operational bounds so bad config values can never cause panics or runaway tabs.
     pub fn sanitize(&mut self) {
-        self.max_concurrency = self.max_concurrency.clamp(1, 8);
+        self.max_concurrency = self.max_concurrency.clamp(1, MAX_CONCURRENCY_CAP);
         self.typing_profile.base_cpm = self.typing_profile.base_cpm.clamp(60, 1200);
         if !self.typing_profile.jitter_ratio.is_finite() {
             self.typing_profile.jitter_ratio = TypingProfile::default().jitter_ratio;
@@ -430,6 +450,13 @@ impl AppConfig {
         }
         if self.default_timeout_secs < 15 {
             self.default_timeout_secs = 15;
+        }
+        self.default_wait_timeout_secs = self
+            .default_wait_timeout_secs
+            .clamp(15, HARD_MAX_SYNC_WAIT_SECS);
+        self.max_sync_wait_secs = self.max_sync_wait_secs.clamp(30, HARD_MAX_SYNC_WAIT_SECS);
+        if self.default_wait_timeout_secs > self.max_sync_wait_secs {
+            self.default_wait_timeout_secs = self.max_sync_wait_secs;
         }
         if self.max_inline_response_chars < 256 {
             self.max_inline_response_chars = 256;
@@ -517,6 +544,18 @@ impl AppConfig {
         }
         if let Some(v) = patch.get("default_timeout_secs").and_then(|x| x.as_u64()) {
             self.default_timeout_secs = v;
+        }
+        if let Some(v) = patch.get("default_wait_timeout_secs") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("default_wait_timeout_secs must be a non-negative integer"))?;
+            self.default_wait_timeout_secs = n;
+        }
+        if let Some(v) = patch.get("max_sync_wait_secs") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("max_sync_wait_secs must be a non-negative integer"))?;
+            self.max_sync_wait_secs = n;
         }
         if let Some(v) = patch.get("auto_start_gui").and_then(|x| x.as_bool()) {
             self.auto_start_gui = v;

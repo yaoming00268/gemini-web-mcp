@@ -89,6 +89,76 @@ pub trait BrowserDriver: Send + Sync {
         anyhow::bail!("file/image paste attachment is not supported by this driver")
     }
 
+    /// Invoke a Gemini Web skill via `@skill_name` inside the composer without clearing existing text.
+    fn invoke_skill(
+        &self,
+        _conv_id: &str,
+        _overrides: &SelectorOverrides,
+        skill_name: &str,
+    ) -> Result<crate::models::SkillInvokeResult> {
+        Ok(crate::models::SkillInvokeResult {
+            skill: skill_name.to_string(),
+            applied: false,
+            method: "unsupported".to_string(),
+            matched_label: None,
+            note: Some("skill invocation not supported by this driver".to_string()),
+        })
+    }
+
+    /// Ensure cursor is at the end of the composer with trailing whitespace so pasted text keeps `@skill` chips.
+    fn append_composer_separator(&self, _conv_id: &str, _overrides: &SelectorOverrides) -> Result<()> {
+        Ok(())
+    }
+
+    /// List skills from `https://gemini.google.com/customize/skills`.
+    fn list_skills(
+        &self,
+        _query: Option<&str>,
+        _installed_only: bool,
+    ) -> Result<Vec<crate::models::GeminiWebSkill>> {
+        anyhow::bail!("listing Gemini Web skills is not supported by this driver")
+    }
+
+    /// Create a skill via `https://gemini.google.com/customize/skills?skillEditor` (or upload).
+    fn create_skill(
+        &self,
+        _req: &crate::models::CreateSkillRequest,
+    ) -> Result<crate::models::CreateSkillResult> {
+        anyhow::bail!("creating Gemini Web skills is not supported by this driver")
+    }
+
+    /// Delete a skill from `https://gemini.google.com/customize/skills`.
+    fn delete_skill(&self, _name: &str) -> Result<serde_json::Value> {
+        anyhow::bail!("deleting Gemini Web skills is not supported by this driver")
+    }
+
+    /// List connected apps / custom MCP servers from Gemini Web Customize -> Connected Apps.
+    fn list_web_mcps(&self, _apps_url: Option<&str>) -> Result<serde_json::Value> {
+        anyhow::bail!("listing custom Web MCP apps is not supported by this driver")
+    }
+
+    /// Add a custom remote HTTPS MCP server on Gemini Web Customize -> Connected Apps.
+    fn add_web_mcp(
+        &self,
+        _req: &crate::models::AddWebMcpRequest,
+    ) -> Result<crate::models::AddWebMcpResult> {
+        anyhow::bail!("adding custom Web MCP apps is not supported by this driver")
+    }
+
+    /// Remove/disconnect a custom MCP app on Gemini Web Customize -> Connected Apps.
+    fn remove_web_mcp(&self, _name: &str, _apps_url: Option<&str>) -> Result<serde_json::Value> {
+        anyhow::bail!("removing custom Web MCP apps is not supported by this driver")
+    }
+
+    /// Run a DOM probe against a transient tab pointing at any `https://gemini.google.com/*` URL.
+    fn probe_url(
+        &self,
+        _url: &str,
+        _overrides: &SelectorOverrides,
+    ) -> Result<DomProbeResult> {
+        anyhow::bail!("probing custom Gemini URLs is not supported by this driver")
+    }
+
     /// Show or hide the optional desktop console GUI window without stopping background workers.
     fn set_window_visible(&self, _visible: bool) -> Result<()> {
         Ok(())
@@ -130,6 +200,9 @@ struct MockState {
     pub deleted_remote_ids: Vec<String>,
     pub submitted_prompts: Vec<(String, String)>,
     pub attached_files: Vec<(String, String, String, usize)>,
+    pub invoked_skills: Vec<(String, String)>,
+    pub skills: Vec<crate::models::GeminiWebSkill>,
+    pub web_mcps: Vec<crate::models::GeminiWebMcpApp>,
     pub response_generator: Option<ResponseGenerator>,
     pub drive_links_generator: Option<DriveLinksGenerator>,
     pub drive_fetch_handler: Option<DriveFetchHandler>,
@@ -202,6 +275,10 @@ impl MockBrowserDriver {
 
     pub fn attached_files(&self) -> Vec<(String, String, String, usize)> {
         self.inner.lock().attached_files.clone()
+    }
+
+    pub fn invoked_skills(&self) -> Vec<(String, String)> {
+        self.inner.lock().invoked_skills.clone()
     }
 
     pub fn open_tab_count(&self) -> usize {
@@ -463,6 +540,194 @@ impl BrowserDriver for MockBrowserDriver {
             bytes.len(),
         ));
         Ok("clipboard_paste".to_string())
+    }
+
+    fn invoke_skill(
+        &self,
+        conv_id: &str,
+        _overrides: &SelectorOverrides,
+        skill_name: &str,
+    ) -> Result<crate::models::SkillInvokeResult> {
+        let mut g = self.inner.lock();
+        g.invoked_skills.push((conv_id.to_string(), skill_name.to_string()));
+        let matched = g
+            .skills
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(skill_name))
+            .map(|s| s.name.clone());
+        if let Some(tab) = g.tabs.get_mut(conv_id) {
+            if !tab.input_buf.is_empty() && !tab.input_buf.ends_with(' ') {
+                tab.input_buf.push(' ');
+            }
+            tab.input_buf.push('@');
+            tab.input_buf.push_str(skill_name);
+        }
+        Ok(crate::models::SkillInvokeResult {
+            skill: skill_name.to_string(),
+            applied: matched.is_some(),
+            method: if matched.is_some() {
+                "mention_chip".to_string()
+            } else {
+                "inline_text".to_string()
+            },
+            matched_label: matched,
+            note: Some("mock skill invocation".to_string()),
+        })
+    }
+
+    fn append_composer_separator(&self, conv_id: &str, _overrides: &SelectorOverrides) -> Result<()> {
+        let mut g = self.inner.lock();
+        if let Some(tab) = g.tabs.get_mut(conv_id) {
+            if !tab.input_buf.is_empty() && !tab.input_buf.ends_with(' ') {
+                tab.input_buf.push(' ');
+            }
+        }
+        Ok(())
+    }
+
+    fn list_skills(
+        &self,
+        query: Option<&str>,
+        installed_only: bool,
+    ) -> Result<Vec<crate::models::GeminiWebSkill>> {
+        let g = self.inner.lock();
+        let ql = query.map(|q| q.trim().to_ascii_lowercase()).filter(|q| !q.is_empty());
+        Ok(g.skills
+            .iter()
+            .filter(|s| !installed_only || s.installed)
+            .filter(|s| {
+                ql.as_ref().is_none_or(|q| {
+                    s.name.to_ascii_lowercase().contains(q)
+                        || s.description.to_ascii_lowercase().contains(q)
+                })
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn create_skill(
+        &self,
+        req: &crate::models::CreateSkillRequest,
+    ) -> Result<crate::models::CreateSkillResult> {
+        let mut g = self.inner.lock();
+        let url = req
+            .editor_url
+            .clone()
+            .unwrap_or_else(|| "https://gemini.google.com/customize/skills?skillEditor".to_string());
+        if !url.starts_with("https://gemini.google.com/") {
+            anyhow::bail!("editor_url must stay on https://gemini.google.com/");
+        }
+        let skill = crate::models::GeminiWebSkill {
+            name: req.name.clone(),
+            description: req.description.clone().unwrap_or_default(),
+            installed: true,
+            section: "installed".to_string(),
+            url: Some("https://gemini.google.com/customize/skills".to_string()),
+        };
+        if req.save {
+            g.skills.retain(|s| !s.name.eq_ignore_ascii_case(&req.name));
+            g.skills.push(skill);
+        }
+        Ok(crate::models::CreateSkillResult {
+            ok: true,
+            applied: true,
+            saved: req.save,
+            verified_in_list: req.save,
+            name: req.name.clone(),
+            url,
+            editor_fields_found: vec!["name".into(), "description".into(), "instructions".into()],
+            available_buttons: vec!["保存".into(), "取消".into()],
+            diagnostic_note: "mock skill created".to_string(),
+        })
+    }
+
+    fn delete_skill(&self, name: &str) -> Result<serde_json::Value> {
+        let mut g = self.inner.lock();
+        let before = g.skills.len();
+        g.skills.retain(|s| !s.name.eq_ignore_ascii_case(name));
+        let removed = g.skills.len() < before;
+        Ok(serde_json::json!({ "ok": removed, "name": name, "removed": removed }))
+    }
+
+    fn list_web_mcps(&self, _apps_url: Option<&str>) -> Result<serde_json::Value> {
+        let g = self.inner.lock();
+        Ok(serde_json::json!({
+            "ok": true,
+            "url": "https://gemini.google.com/customize/apps",
+            "apps": g.web_mcps.clone(),
+            "custom_add_available": true,
+            "diagnostic_note": "mock web MCP list"
+        }))
+    }
+
+    fn add_web_mcp(
+        &self,
+        req: &crate::models::AddWebMcpRequest,
+    ) -> Result<crate::models::AddWebMcpResult> {
+        if !req.server_url.trim().starts_with("https://") {
+            anyhow::bail!("server_url must use https://");
+        }
+        let mut g = self.inner.lock();
+        let app_name = req
+            .name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| req.server_url.clone());
+        let mut matched_fields = vec!["server_url".to_string()];
+        if req.name.is_some() {
+            matched_fields.push("name".to_string());
+        }
+        if req.description.is_some() {
+            matched_fields.push("description".to_string());
+        }
+        if req.client_id.is_some() {
+            matched_fields.push("client_id".to_string());
+        }
+        if req.client_secret.is_some() {
+            matched_fields.push("client_secret".to_string());
+        }
+        if req.bearer_token.is_some() {
+            matched_fields.push("bearer_token".to_string());
+        }
+        g.web_mcps.push(crate::models::GeminiWebMcpApp {
+            name: app_name,
+            description: req.description.clone().unwrap_or_default(),
+            connected: req.auth_type.as_deref() != Some("oauth"),
+            is_custom: true,
+            server_url: Some(req.server_url.clone()),
+            section: "custom".to_string(),
+        });
+        Ok(crate::models::AddWebMcpResult {
+            ok: true,
+            applied: true,
+            oauth_required: req.auth_type.as_deref() == Some("oauth"),
+            url: "https://gemini.google.com/customize/apps".to_string(),
+            matched_fields,
+            available_buttons: vec!["下一步".into()],
+            diagnostic_note: "mock custom Web MCP added".to_string(),
+        })
+    }
+
+    fn remove_web_mcp(&self, name: &str, _apps_url: Option<&str>) -> Result<serde_json::Value> {
+        let mut g = self.inner.lock();
+        let before = g.web_mcps.len();
+        g.web_mcps.retain(|a| !a.name.eq_ignore_ascii_case(name));
+        let removed = g.web_mcps.len() < before;
+        Ok(serde_json::json!({ "ok": removed, "name": name, "removed": removed }))
+    }
+
+    fn probe_url(&self, url: &str, _overrides: &SelectorOverrides) -> Result<DomProbeResult> {
+        if !url.starts_with("https://gemini.google.com/") {
+            anyhow::bail!("probe url must stay on https://gemini.google.com/");
+        }
+        Ok(DomProbeResult {
+            url: url.to_string(),
+            title: "Gemini (Mock Probe URL)".to_string(),
+            logged_in: true,
+            input_found: url.contains("/app"),
+            diagnostic_note: Some("mock probe_url ok".to_string()),
+            ..Default::default()
+        })
     }
 
     fn real_delays(&self) -> bool {

@@ -7,9 +7,9 @@ use crate::scheduler::Scheduler;
 use crate::typing::build_typing_plan;
 use crate::humanizer::{detect_missing_attachments_warning, humanize_prompt};
 
-/// Upper bound on any single blocking HTTP wait call so MCP clients with ~180s
-/// request deadlines receive a structured progress snapshot instead of timing out.
-pub const MAX_SYNC_WAIT_SECS: u64 = 55;
+/// Default upper bound on any single blocking HTTP wait call (5 minutes).
+/// Can be raised per installation via `config.max_sync_wait_secs` up to `HARD_MAX_SYNC_WAIT_SECS`.
+pub const MAX_SYNC_WAIT_SECS: u64 = crate::config::DEFAULT_MAX_SYNC_WAIT_SECS;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -473,10 +473,14 @@ impl BridgeHttpServer {
                 let parsed: Result<SubtaskSpec> = serde_json::from_value(body.clone()).map_err(Into::into);
                 parsed.and_then(|spec| {
                     let wait = spec.wait;
+                    let cfg = store.config();
+                    let wait_cap = cfg
+                        .max_sync_wait_secs
+                        .clamp(30, crate::config::HARD_MAX_SYNC_WAIT_SECS);
                     let requested = spec
                         .wait_timeout_secs
-                        .unwrap_or(spec.timeout_secs.unwrap_or(MAX_SYNC_WAIT_SECS));
-                    let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
+                        .unwrap_or(cfg.default_wait_timeout_secs);
+                    let capped = requested.clamp(1, wait_cap);
                     let warnings: Vec<String> =
                         detect_missing_attachments_warning(&spec.prompt, !spec.attachments.is_empty())
                             .into_iter()
@@ -508,11 +512,15 @@ impl BridgeHttpServer {
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 let wait_all = body.get("wait_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                let cfg = store.config();
+                let wait_cap = cfg
+                    .max_sync_wait_secs
+                    .clamp(30, crate::config::HARD_MAX_SYNC_WAIT_SECS);
                 let requested = body
                     .get("wait_timeout_secs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(MAX_SYNC_WAIT_SECS);
-                let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
+                    .unwrap_or(cfg.default_wait_timeout_secs);
+                let capped = requested.clamp(1, wait_cap);
                 let specs_val = body.get("subtasks").cloned().unwrap_or_else(|| json!([]));
                 let parsed: Result<Vec<SubtaskSpec>> =
                     serde_json::from_value(specs_val).map_err(Into::into);
@@ -629,11 +637,15 @@ impl BridgeHttpServer {
                     Ok(v) => v.unwrap_or(false),
                     Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
                 };
+                let cfg = store.config();
+                let wait_cap = cfg
+                    .max_sync_wait_secs
+                    .clamp(30, crate::config::HARD_MAX_SYNC_WAIT_SECS);
                 let requested = body
                     .get("timeout_secs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(MAX_SYNC_WAIT_SECS);
-                let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
+                    .unwrap_or(cfg.default_wait_timeout_secs);
+                let capped = requested.clamp(1, wait_cap);
                 let wait_start = std::time::Instant::now();
                 if let Some(cid) = body.get("conv_id").and_then(|v| v.as_str()) {
                     self.scheduler
@@ -662,11 +674,15 @@ impl BridgeHttpServer {
                 let cid = body.get("conv_id").and_then(|v| v.as_str()).unwrap_or("");
                 let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
                 let wait = body.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+                let cfg = store.config();
+                let wait_cap = cfg
+                    .max_sync_wait_secs
+                    .clamp(30, crate::config::HARD_MAX_SYNC_WAIT_SECS);
                 let requested = body
                     .get("wait_timeout_secs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(MAX_SYNC_WAIT_SECS);
-                let capped = requested.clamp(1, MAX_SYNC_WAIT_SECS);
+                    .unwrap_or(cfg.default_wait_timeout_secs);
+                let capped = requested.clamp(1, wait_cap);
                 let hmode = parse_optional_enum(
                     body,
                     "humanize_mode",
@@ -690,6 +706,11 @@ impl BridgeHttpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
+                let skills: Vec<String> = match body.get("skills") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone())
+                        .context("invalid skills array (expected array of strings)")?,
+                };
                 let attachments: Vec<crate::models::AttachmentSpec> = match body.get("attachments") {
                     None | Some(Value::Null) => Vec::new(),
                     Some(v) => serde_json::from_value(v.clone())
@@ -714,6 +735,7 @@ impl BridgeHttpServer {
                     dmode,
                     dfolder,
                     model,
+                    skills,
                     attachments,
                 )?;
                 let wait_start = std::time::Instant::now();
@@ -780,39 +802,143 @@ impl BridgeHttpServer {
                 })
             }
             ("POST", "/api/probe") => {
-                let cid = body
-                    .get("conv_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| store.active_conv_id())
-                    .unwrap_or_else(|| "__login__".to_string());
                 let cfg = store.config();
-                let url = if cid == "__login__" {
-                    cfg.gemini_base_url.clone()
+                if let Some(custom_url) = body
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.scheduler
+                        .driver()
+                        .probe_url(custom_url, &cfg.selectors)
+                        .map(|p| json!({ "ok": true, "data": p }))
                 } else {
-                    store
-                        .get_conversation(&cid)
-                        .map(|r| r.gemini_url)
-                        .unwrap_or_else(|| cfg.gemini_base_url.clone())
+                    let cid = body
+                        .get("conv_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| store.active_conv_id())
+                        .unwrap_or_else(|| "__login__".to_string());
+                    let url = if cid == "__login__" {
+                        cfg.gemini_base_url.clone()
+                    } else {
+                        store
+                            .get_conversation(&cid)
+                            .map(|r| r.gemini_url)
+                            .unwrap_or_else(|| cfg.gemini_base_url.clone())
+                    };
+                    let target_rid = store.get_conversation(&cid).and_then(|r| r.remote_chat_id);
+                    self.scheduler
+                        .driver()
+                        .ensure_tab(&cid, &url)
+                        .and_then(|_| {
+                            self.scheduler
+                                .driver()
+                                .probe(&cid, &cfg.selectors, target_rid.as_deref())
+                        })
+                        .map(|p| {
+                            store.set_login_state(
+                                p.logged_in && !p.login_wall,
+                                p.diagnostic_note.clone().unwrap_or_default(),
+                                Some(p.clone()),
+                            );
+                            json!({ "ok": true, "data": p })
+                        })
+                }
+            }
+            ("POST", "/api/skills/list") => {
+                let query_s = body.get("query").and_then(|v| v.as_str());
+                let installed_only = match parse_optional_bool(body, "installed_only") {
+                    Ok(v) => v.unwrap_or(false),
+                    Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
                 };
-                let target_rid = store.get_conversation(&cid).and_then(|r| r.remote_chat_id);
                 self.scheduler
                     .driver()
-                    .ensure_tab(&cid, &url)
-                    .and_then(|_| {
-                        self.scheduler
-                            .driver()
-                            .probe(&cid, &cfg.selectors, target_rid.as_deref())
-                    })
-                    .map(|p| {
-                        store.set_login_state(
-                            p.logged_in && !p.login_wall,
-                            p.diagnostic_note.clone().unwrap_or_default(),
-                            Some(p.clone()),
-                        );
-                        json!({ "ok": true, "data": p })
-                    })
+                    .list_skills(query_s, installed_only)
+                    .map(|skills| json!({ "ok": true, "count": skills.len(), "data": skills }))
             }
+            ("POST", "/api/skills/create") => {
+                let parsed: Result<crate::models::CreateSkillRequest> =
+                    serde_json::from_value(body.clone()).map_err(Into::into);
+                parsed.and_then(|req| {
+                    let res = self.scheduler.driver().create_skill(&req)?;
+                    store.log(
+                        if res.ok { "info" } else { "warn" },
+                        "skills",
+                        None,
+                        format!(
+                            "Create skill '{}' => ok={} saved={} verified={}",
+                            res.name, res.ok, res.saved, res.verified_in_list
+                        ),
+                    );
+                    Ok(json!({ "ok": true, "data": res }))
+                })
+            }
+            ("POST", "/api/skills/delete") => (|| -> Result<Value> {
+                let name = body
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("name is required"))?;
+                let res = self.scheduler.driver().delete_skill(name)?;
+                store.log(
+                    "info",
+                    "skills",
+                    None,
+                    format!("Delete skill '{name}' requested"),
+                );
+                Ok(json!({ "ok": true, "data": res }))
+            })(),
+            ("POST", "/api/web-mcp/list") => {
+                let apps_url = body.get("apps_url").and_then(|v| v.as_str());
+                self.scheduler
+                    .driver()
+                    .list_web_mcps(apps_url)
+                    .map(|data| json!({ "ok": true, "data": data }))
+            }
+            ("POST", "/api/web-mcp/add") => {
+                let parsed: Result<crate::models::AddWebMcpRequest> =
+                    serde_json::from_value(body.clone()).map_err(Into::into);
+                parsed.and_then(|req| {
+                    // Never log client_secret or bearer_token.
+                    let label = req
+                        .name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&req.server_url)
+                        .to_string();
+                    let res = self.scheduler.driver().add_web_mcp(&req)?;
+                    store.log(
+                        if res.ok { "info" } else { "warn" },
+                        "web_mcp",
+                        None,
+                        format!(
+                            "Add custom Web MCP '{label}' => ok={} applied={} oauth_required={}",
+                            res.ok, res.applied, res.oauth_required
+                        ),
+                    );
+                    Ok(json!({ "ok": true, "data": res }))
+                })
+            }
+            ("POST", "/api/web-mcp/remove") => (|| -> Result<Value> {
+                let name = body
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("name is required"))?;
+                let apps_url = body.get("apps_url").and_then(|v| v.as_str());
+                let res = self.scheduler.driver().remove_web_mcp(name, apps_url)?;
+                store.log(
+                    "info",
+                    "web_mcp",
+                    None,
+                    format!("Remove custom Web MCP '{name}' requested"),
+                );
+                Ok(json!({ "ok": true, "data": res }))
+            })(),
             ("POST", "/api/drive/list") => {
                 let cfg = store.config();
                 let collector = DriveCollector::new(cfg.drive);
@@ -1156,7 +1282,7 @@ fn attach_wait_meta(
         if next_action == "poll_wait" {
             obj.insert(
                 "wait_advice".into(),
-                json!("Gemini Web is actively running with no error or wall. Keep polling gemini_wait_for_conversation instead of rewriting locally — waiting saves expensive local output tokens."),
+                json!("Gemini Web is actively running with no error or wall. Coding/analysis Task runs commonly take 3–5 minutes; call gemini_wait_for_conversation with timeout_secs=240..300 (returns immediately upon completion) instead of short polling or rewriting locally."),
             );
         } else if next_action == "done" && !fallback.fallback_recommended {
             obj.insert(
@@ -1360,7 +1486,7 @@ impl BridgeClient {
         let addr = format!("{}:{}", self.host, self.port);
         let mut stream = TcpStream::connect(&addr)
             .with_context(|| format!("connect to Gemini Web MCP daemon at {addr}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(360)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(660)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
         let payload = match body {

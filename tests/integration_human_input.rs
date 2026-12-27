@@ -143,7 +143,9 @@ fn config_sanitize_clamps_invalid_bounds() {
     cfg.typing_profile.punctuation_pause_ms = (500, 100);
     cfg.sanitize();
 
-    assert_eq!(cfg.max_concurrency, 8);
+    assert_eq!(cfg.max_concurrency, 12);
+    assert_eq!(cfg.default_wait_timeout_secs, 240);
+    assert_eq!(cfg.max_sync_wait_secs, 300);
     assert_eq!(cfg.typing_profile.base_cpm, 60);
     assert!((cfg.typing_profile.typo_prob - 0.08).abs() < 1e-6);
     assert_eq!(cfg.typing_profile.ime_chunk_chars, (6, 6));
@@ -1159,6 +1161,7 @@ fn health_summary_separates_historical_challenge_from_active_fallback_and_syncs_
             prompt: "hi".into(),
             task_mode: Some("task".into()),
             model: None,
+            skills: vec![],
             keep_context: Some(false),
             auto_delete_on_collect: Some(true),
             humanize_mode: None,
@@ -1209,12 +1212,56 @@ fn missing_attachments_warning_skips_greenfield_readme_generation() {
 
 #[test]
 fn model_selection_and_recommendation_route_frontend_neon_backend_helium() {
-    use gemini_web_mcp::models::{model_candidate_labels, recommend_model_for_prompt};
-    assert_eq!(model_candidate_labels("neon"), vec!["Neon", "氖"]);
-    assert_eq!(model_candidate_labels("helium"), vec!["Helium", "氦"]);
+    use gemini_web_mcp::models::{
+        model_candidate_labels, recommend_model_for_prompt, resolve_effective_model,
+    };
+    assert_eq!(
+        model_candidate_labels("neon"),
+        vec!["Neon High", "氖 高", "氖高", "Neon Pro", "Neon", "氖"]
+    );
+    assert_eq!(
+        model_candidate_labels("helium"),
+        vec!["Helium High", "氦 高", "氦高", "Helium Pro", "Helium", "氦"]
+    );
+    assert_eq!(model_candidate_labels("highest")[0], "Ultra");
     assert!(model_candidate_labels("auto").is_empty());
     assert_eq!(recommend_model_for_prompt("设计一个带玻璃质感的矢量前端 UI 动画组件").0, "neon");
     assert_eq!(recommend_model_for_prompt("实现高并发 Rust 异步音频解码后端与 SQL 存储").0, "helium");
+    assert_eq!(recommend_model_for_prompt("写一份项目总结").0, "highest");
+    assert_eq!(
+        resolve_effective_model(None, Some("auto_high"), "设计玻璃拟态 SVG UI 按钮").as_deref(),
+        Some("neon")
+    );
+    assert_eq!(
+        resolve_effective_model(Some("auto"), Some("auto_high"), "写一份总结"),
+        None
+    );
+    assert_eq!(
+        resolve_effective_model(None, Some("auto_high"), "写一份普通会议纪要").as_deref(),
+        Some("highest")
+    );
+}
+
+#[test]
+fn wait_revision_since_wakes_immediately() {
+    use gemini_web_mcp::state::AppStore;
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("gwm-condvar-test-{}", uuid::Uuid::new_v4().simple()));
+    let cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    let store = AppStore::new(cfg, "mock").unwrap();
+    let seen = store.revision();
+    let st = store.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        st.log("info", "test", None, "wake");
+    });
+    let start = Instant::now();
+    let next = store.wait_revision_since(seen, Duration::from_secs(2));
+    let elapsed = start.elapsed();
+    handle.join().unwrap();
+    assert!(next > seen);
+    assert!(elapsed < Duration::from_millis(400), "expected early wakeup, took {elapsed:?}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

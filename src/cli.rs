@@ -23,6 +23,7 @@ CLI SUBCOMMANDS:
   show | hide | shutdown                  Reveal console GUI, hide it back to background, or stop daemon
   preview --prompt "..." [--humanize ...] Dry-run prompt humanizer + typing cadence telemetry
   submit --prompt "..." [options]         Submit one subtask (--prompt-file, --title, --parent, --mode,
+                                          --model, --skill NAME (repeatable, invokes @NAME),
                                           --keep-context, --no-auto-delete, --humanize, --typing,
                                           --attach FILE, --image IMG, --drive-file ID|URL, --drive-link URL,
                                           --drive off|auto|force, --drive-folder, --wait, --timeout)
@@ -32,13 +33,15 @@ CLI SUBCOMMANDS:
   pack --dir <DIR> [--out FILE] [--max-bytes N]
                                           Bundle repo tree + source files into one attachable Markdown file
   get <conv_id> [--full] [--offset N]     Show conversation details & collected output
-  wait [--conv ID | --parent ID]          Wait for terminal completion (--timeout SECS)
-  send <conv_id> --prompt "..." [--wait]  Send follow-up in a kept conversation reusing context
+  wait [--conv ID | --parent ID]          Wait for terminal completion (--timeout SECS, default 240, cap 300)
+  send <conv_id> --prompt "..." [--wait]  Send follow-up (--skill NAME, --model, --attach, ...)
   collect <conv_id>                       Force harvest latest output to local artifact
   policy <conv_id> --keep true|false      Agent sets keep_context / auto_delete policy
   delete <conv_id> [--force] [--purge]    Delete remote Gemini chat (artifact backed up first)
   open|focus [conv_id | __login__]        Focus embedded browser tab in Console GUI
-  probe [conv_id]                         Run DOM selector & login wall diagnostic probe
+  probe [conv_id] [--url URL]             Run DOM selector probe (or transient https://gemini.google.com/* URL)
+  skills <list|create|delete> [...]       List, create (?skillEditor or upload), or delete Gemini Web skills
+  web-mcp <list|add|remove> [...]         List, add, or remove custom remote HTTPS MCP servers
   drive-list [--folder ID] [--query Q]    Read-only Google Drive listing/search via gdrive CLI
   drive-collect [--file ID|URL] [--tag T] Collect large output from Drive (--format md|txt|csv|pdf)
   config [show | set --json '{{...}}']      Inspect or update runtime configuration
@@ -164,6 +167,10 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             let atts = collect_attachment_flags(rest);
             if !atts.is_empty() {
                 body["attachments"] = json!(atts);
+            }
+            let skills = collect_multi_flag(rest, "--skill");
+            if !skills.is_empty() {
+                body["skills"] = json!(skills);
             }
             if has_flag(rest, "--wait") {
                 body["wait"] = json!(true);
@@ -295,6 +302,10 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             if !atts.is_empty() {
                 body["attachments"] = json!(atts);
             }
+            let skills = collect_multi_flag(&rest[1..], "--skill");
+            if !skills.is_empty() {
+                body["skills"] = json!(skills);
+            }
             if let Some(v) = flag_val_u64(rest, "--timeout")? {
                 body["wait_timeout_secs"] = json!(v);
             }
@@ -340,10 +351,108 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
         }
         "probe" => {
             let mut body = json!({});
-            if let Some(cid) = rest.first().filter(|s| !s.starts_with("--")) {
+            if let Some(u) = flag_val(rest, "--url") {
+                body["url"] = json!(u);
+            } else if let Some(cid) = rest.first().filter(|s| !s.starts_with("--")) {
                 body["conv_id"] = json!(cid);
             }
             dispatch_tool_call(cfg, allow_auto, "gemini_probe_dom", &body)?
+        }
+        "skills" => {
+            let action = rest.first().map(String::as_str).unwrap_or("list");
+            let srest = if rest.len() > 1 { &rest[1..] } else { &[] };
+            match action {
+                "list" => {
+                    let mut body = json!({ "installed_only": has_flag(srest, "--installed") });
+                    if let Some(q) = flag_val(srest, "--query") {
+                        body["query"] = json!(q);
+                    }
+                    dispatch_tool_call(cfg, allow_auto, "gemini_list_skills", &body)?
+                }
+                "create" => {
+                    let name = flag_val(srest, "--name")
+                        .ok_or_else(|| anyhow::anyhow!("--name <SKILL_NAME> is required"))?;
+                    let mut body = json!({ "name": name, "save": !has_flag(srest, "--no-save") });
+                    if let Some(d) = flag_val(srest, "--description") {
+                        body["description"] = json!(d);
+                    }
+                    if let Some(i) = flag_val(srest, "--instructions") {
+                        body["instructions"] = json!(i);
+                    } else if let Some(f) = flag_val(srest, "--instructions-file") {
+                        let s = fs::read_to_string(&f)
+                            .with_context(|| format!("read instructions file {f}"))?;
+                        body["instructions"] = json!(strip_bom(&s));
+                    }
+                    if let Some(u) = flag_val(srest, "--upload") {
+                        body["upload_path"] = json!(u);
+                    }
+                    if let Some(eu) = flag_val(srest, "--editor-url") {
+                        body["editor_url"] = json!(eu);
+                    }
+                    dispatch_tool_call(cfg, allow_auto, "gemini_create_skill", &body)?
+                }
+                "delete" => {
+                    let name = flag_val(srest, "--name")
+                        .or_else(|| srest.first().filter(|s| !s.starts_with("--")).cloned())
+                        .ok_or_else(|| anyhow::anyhow!("skill name is required"))?;
+                    dispatch_tool_call(cfg, allow_auto, "gemini_delete_skill", &json!({ "name": name }))?
+                }
+                other => anyhow::bail!("unknown skills subcommand '{other}' (expected list|create|delete)"),
+            }
+        }
+        "web-mcp" => {
+            let action = rest.first().map(String::as_str).unwrap_or("list");
+            let wrest = if rest.len() > 1 { &rest[1..] } else { &[] };
+            match action {
+                "list" => {
+                    let mut body = json!({});
+                    if let Some(u) = flag_val(wrest, "--apps-url") {
+                        body["apps_url"] = json!(u);
+                    }
+                    dispatch_tool_call(cfg, allow_auto, "gemini_list_web_mcps", &body)?
+                }
+                "add" => {
+                    let server_url = flag_val(wrest, "--url")
+                        .ok_or_else(|| anyhow::anyhow!("--url <HTTPS_MCP_URL> is required"))?;
+                    let mut body = json!({
+                        "server_url": server_url,
+                        "open_for_oauth": !has_flag(wrest, "--no-open-oauth")
+                    });
+                    if let Some(n) = flag_val(wrest, "--name") {
+                        body["name"] = json!(n);
+                    }
+                    if let Some(d) = flag_val(wrest, "--description") {
+                        body["description"] = json!(d);
+                    }
+                    if let Some(a) = flag_val(wrest, "--auth-type") {
+                        body["auth_type"] = json!(a);
+                    }
+                    if let Some(c) = flag_val(wrest, "--client-id") {
+                        body["client_id"] = json!(c);
+                    }
+                    if let Some(cs) = flag_val(wrest, "--client-secret") {
+                        body["client_secret"] = json!(cs);
+                    }
+                    if let Some(bt) = flag_val(wrest, "--bearer-token") {
+                        body["bearer_token"] = json!(bt);
+                    }
+                    if let Some(au) = flag_val(wrest, "--apps-url") {
+                        body["apps_url"] = json!(au);
+                    }
+                    dispatch_tool_call(cfg, allow_auto, "gemini_add_web_mcp", &body)?
+                }
+                "remove" => {
+                    let name = flag_val(wrest, "--name")
+                        .or_else(|| wrest.first().filter(|s| !s.starts_with("--")).cloned())
+                        .ok_or_else(|| anyhow::anyhow!("app name is required"))?;
+                    let mut body = json!({ "name": name });
+                    if let Some(au) = flag_val(wrest, "--apps-url") {
+                        body["apps_url"] = json!(au);
+                    }
+                    dispatch_tool_call(cfg, allow_auto, "gemini_remove_web_mcp", &body)?
+                }
+                other => anyhow::bail!("unknown web-mcp subcommand '{other}' (expected list|add|remove)"),
+            }
         }
         "drive-list" => {
             let mut body = json!({});
@@ -428,6 +537,24 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
 
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
+}
+
+fn collect_multi_flag(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let prefix = format!("{name}=");
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            out.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = args[i].strip_prefix(&prefix) {
+            out.push(rest.to_string());
+        }
+        i += 1;
+    }
+    out
 }
 
 fn collect_attachment_flags(args: &[String]) -> Vec<Value> {
