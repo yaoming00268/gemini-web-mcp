@@ -828,23 +828,84 @@ impl BridgeHttpServer {
                             .map(|r| r.gemini_url)
                             .unwrap_or_else(|| cfg.gemini_base_url.clone())
                     };
+                    let wait_ready = match parse_optional_bool(body, "wait_ready") {
+                        Ok(v) => v.unwrap_or(true),
+                        Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+                    };
+                    let refresh = match parse_optional_bool(body, "refresh") {
+                        Ok(v) => v.unwrap_or(false),
+                        Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+                    };
+                    let wait_timeout_secs = body
+                        .get("wait_timeout_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(12)
+                        .clamp(1, 30);
                     let target_rid = store.get_conversation(&cid).and_then(|r| r.remote_chat_id);
-                    self.scheduler
-                        .driver()
-                        .ensure_tab(&cid, &url)
-                        .and_then(|_| {
-                            self.scheduler
-                                .driver()
-                                .probe(&cid, &cfg.selectors, target_rid.as_deref())
-                        })
-                        .map(|p| {
-                            store.set_login_state(
-                                p.logged_in && !p.login_wall,
-                                p.diagnostic_note.clone().unwrap_or_default(),
-                                Some(p.clone()),
-                            );
-                            json!({ "ok": true, "data": p })
-                        })
+                    let driver = self.scheduler.driver();
+                    let start = std::time::Instant::now();
+                    let deadline = start + Duration::from_secs(wait_timeout_secs);
+                    let mut auto_refreshed = false;
+                    (|| -> Result<Value> {
+                        driver.ensure_tab(&cid, &url)?;
+                        if refresh {
+                            driver.navigate_tab(&cid, &url)?;
+                            if driver.real_delays() {
+                                thread::sleep(Duration::from_millis(900));
+                            }
+                        }
+                        let final_probe = loop {
+                            let p = driver.probe(&cid, &cfg.selectors, target_rid.as_deref())?;
+                            let definitive = (p.logged_in && !p.login_wall)
+                                || p.login_wall
+                                || p.challenge_wall
+                                || p.rate_limited;
+                            if definitive || !wait_ready || std::time::Instant::now() >= deadline {
+                                break p;
+                            }
+                            if driver.real_delays()
+                                && !auto_refreshed
+                                && !refresh
+                                && start.elapsed() >= Duration::from_secs(5)
+                                && !p.input_found
+                                && !p.login_wall
+                                && !p.challenge_wall
+                            {
+                                let _ = driver.navigate_tab(&cid, &url);
+                                auto_refreshed = true;
+                                store.log(
+                                    "info",
+                                    "probe",
+                                    Some(&cid),
+                                    "Auto-refreshed tab during probe hydration wait",
+                                );
+                                thread::sleep(Duration::from_millis(1200));
+                            } else {
+                                thread::sleep(if driver.real_delays() {
+                                    Duration::from_millis(650)
+                                } else {
+                                    Duration::from_millis(15)
+                                });
+                            }
+                        };
+                        let page_ready = (final_probe.logged_in && !final_probe.login_wall)
+                            || final_probe.login_wall
+                            || final_probe.challenge_wall
+                            || final_probe.rate_limited;
+                        store.set_login_state(
+                            final_probe.logged_in && !final_probe.login_wall,
+                            final_probe.diagnostic_note.clone().unwrap_or_default(),
+                            Some(final_probe.clone()),
+                        );
+                        let waited = ((start.elapsed().as_secs_f64() * 10.0).round()) / 10.0;
+                        Ok(json!({
+                            "ok": true,
+                            "data": final_probe,
+                            "waited_secs": waited,
+                            "refreshed": refresh || auto_refreshed,
+                            "page_ready": page_ready
+                        }))
+                    })()
                 }
             }
             ("POST", "/api/skills/list") => {

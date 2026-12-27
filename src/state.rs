@@ -183,15 +183,13 @@ impl AppStore {
     pub fn set_login_state(&self, logged_in: bool, note: impl Into<String>, probe: Option<DomProbeResult>) {
         let mut g = self.inner.write();
         if let Some(p) = probe {
-            // An empty/unloaded background tab probe (blank title, no input, no wall) must NOT
-            // clobber an already-verified signed-in state during concurrent tab launches.
-            let is_unloaded_blank = !p.logged_in
+            // Transient hydrating probes (blank OR composer visible before OneBar account marker mounts)
+            // must NOT clobber an already-verified signed-in state. Real login/challenge/rate walls still update.
+            let is_hydrating_non_wall = !p.logged_in
                 && !p.login_wall
                 && !p.challenge_wall
-                && !p.rate_limited
-                && !p.input_found
-                && p.title.trim().is_empty();
-            if is_unloaded_blank && g.logged_in {
+                && !p.rate_limited;
+            if is_hydrating_non_wall && g.logged_in {
                 return;
             }
             // Keep top-level logged_in strictly consistent with the stored probe snapshot.

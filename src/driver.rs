@@ -36,6 +36,11 @@ pub trait BrowserDriver: Send + Sync {
 
     fn ensure_tab(&self, conv_id: &str, url: &str) -> Result<()>;
 
+    /// Navigate or reload an existing tab to `url` (used to recover from stalled SPA hydration).
+    fn navigate_tab(&self, _conv_id: &str, _url: &str) -> Result<()> {
+        Ok(())
+    }
+
     fn close_tab(&self, conv_id: &str) -> Result<()>;
 
     fn focus_tab(&self, conv_id: &str) -> Result<()>;
@@ -203,6 +208,8 @@ struct MockState {
     pub invoked_skills: Vec<(String, String)>,
     pub skills: Vec<crate::models::GeminiWebSkill>,
     pub web_mcps: Vec<crate::models::GeminiWebMcpApp>,
+    pub probe_warmup_failures: HashMap<String, usize>,
+    pub refresh_calls: Vec<(String, String)>,
     pub response_generator: Option<ResponseGenerator>,
     pub drive_links_generator: Option<DriveLinksGenerator>,
     pub drive_fetch_handler: Option<DriveFetchHandler>,
@@ -242,6 +249,14 @@ impl MockBrowserDriver {
 
     pub fn fail_next_probe_for(&self, conv_id: &str) {
         self.inner.lock().crash_once.insert(conv_id.to_string(), true);
+    }
+
+    pub fn set_probe_warmup_failures(&self, conv_id: &str, count: usize) {
+        self.inner.lock().probe_warmup_failures.insert(conv_id.to_string(), count);
+    }
+
+    pub fn refresh_calls(&self) -> Vec<(String, String)> {
+        self.inner.lock().refresh_calls.clone()
     }
 
     pub fn set_response_generator<F>(&self, f: F)
@@ -317,6 +332,15 @@ impl BrowserDriver for MockBrowserDriver {
         Ok(())
     }
 
+    fn navigate_tab(&self, conv_id: &str, url: &str) -> Result<()> {
+        let mut g = self.inner.lock();
+        g.refresh_calls.push((conv_id.to_string(), url.to_string()));
+        if let Some(tab) = g.tabs.get_mut(conv_id) {
+            tab.url = url.to_string();
+        }
+        Ok(())
+    }
+
     fn close_tab(&self, conv_id: &str) -> Result<()> {
         self.inner.lock().tabs.remove(conv_id);
         Ok(())
@@ -336,13 +360,37 @@ impl BrowserDriver for MockBrowserDriver {
         if g.crash_once.remove(conv_id).unwrap_or(false) {
             anyhow::bail!("simulated WebView renderer crash");
         }
-        let tab = g
-            .tabs
-            .get(conv_id)
-            .ok_or_else(|| anyhow::anyhow!("tab not open: {conv_id}"))?;
+        let (tab_url, tab_rid, turn_count, last_resp_len) = {
+            let tab = g
+                .tabs
+                .get(conv_id)
+                .ok_or_else(|| anyhow::anyhow!("tab not open: {conv_id}"))?;
+            (
+                tab.url.clone(),
+                tab.remote_id.clone(),
+                tab.turn_count,
+                tab.last_response.len(),
+            )
+        };
+        if let Some(rem) = g.probe_warmup_failures.get_mut(conv_id) {
+            if *rem > 0 {
+                *rem -= 1;
+                return Ok(DomProbeResult {
+                    url: tab_url,
+                    title: String::new(),
+                    logged_in: false,
+                    login_wall: false,
+                    challenge_wall: false,
+                    rate_limited: false,
+                    input_found: false,
+                    diagnostic_note: Some("Prompt input not found yet".into()),
+                    ..Default::default()
+                });
+            }
+        }
         let logged_in = !g.login_wall;
         Ok(DomProbeResult {
-            url: tab.url.clone(),
+            url: tab_url,
             title: "Gemini (Mock)".into(),
             logged_in,
             login_wall: g.login_wall,
@@ -352,10 +400,10 @@ impl BrowserDriver for MockBrowserDriver {
             send_found: logged_in,
             stop_found: false,
             mode_button_found: logged_in,
-            response_count: tab.turn_count,
-            latest_response_len: tab.last_response.len(),
+            response_count: turn_count,
+            latest_response_len: last_resp_len,
             sidebar_chat_found: true,
-            detected_remote_id: Some(tab.remote_id.clone()),
+            detected_remote_id: Some(tab_rid),
             matched_selectors: serde_json::json!({ "input": "mock" }),
             diagnostic_note: Some("mock ok".into()),
         })

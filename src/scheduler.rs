@@ -589,19 +589,45 @@ impl Scheduler {
         }
 
         // 2. Probe DOM for login/CAPTCHA/rate-limit walls before typing anything.
+        // Wait for both composer AND OneBar account marker (up to ~10 attempts) and auto-refresh once
+        // if the initial SPA load stalls blank.
         let mut probe = None;
-        for attempt in 0..(if self.driver.real_delays() { 6 } else { 1 }) {
+        let max_attempts = if self.driver.real_delays() { 10 } else { 1 };
+        let mut auto_refreshed = false;
+        for attempt in 0..max_attempts {
             match self
                 .driver
                 .probe(conv_id, &cfg.selectors, rec.remote_chat_id.as_deref())
             {
                 Ok(p) => {
-                    let ready = p.login_wall || p.challenge_wall || p.rate_limited || p.input_found;
+                    let definitive = p.login_wall
+                        || p.challenge_wall
+                        || p.rate_limited
+                        || (p.input_found && p.logged_in);
+                    let stalled_blank = self.driver.real_delays()
+                        && !auto_refreshed
+                        && attempt == 4
+                        && !p.input_found
+                        && !p.login_wall
+                        && !p.challenge_wall
+                        && !p.rate_limited;
                     probe = Some(p);
-                    if ready || attempt == 5 {
+                    if definitive || attempt + 1 >= max_attempts {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(1000));
+                    if stalled_blank {
+                        let _ = self.driver.navigate_tab(conv_id, &rec.gemini_url);
+                        auto_refreshed = true;
+                        self.store.log(
+                            "info",
+                            "probe",
+                            Some(conv_id),
+                            "Stalled initial load detected; auto-refreshed tab and continuing wait",
+                        );
+                        thread::sleep(Duration::from_millis(1200));
+                    } else {
+                        thread::sleep(Duration::from_millis(900));
+                    }
                 }
                 Err(e) => {
                     self.mark_crash_or_fail(conv_id, format!("DOM probe failed: {e}"));

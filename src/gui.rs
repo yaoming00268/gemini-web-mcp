@@ -1574,6 +1574,15 @@ impl BrowserDriver for WryDriverHandle {
         }))
     }
 
+    fn navigate_tab(&self, conv_id: &str, url: &str) -> Result<()> {
+        self.proxy
+            .send_event(GuiEvent::NavigateTab {
+                conv_id: conv_id.to_string(),
+                url: url.to_string(),
+            })
+            .map_err(|_| anyhow::anyhow!("GUI event loop closed"))
+    }
+
     fn probe_url(
         &self,
         url: &str,
@@ -1584,12 +1593,41 @@ impl BrowserDriver for WryDriverHandle {
         let tab_id = "__probe__";
         let _close_guard = TabCloseGuard::new(self, tab_id);
         self.ensure_tab(tab_id, &valid_url)?;
-        let _ = self.proxy.send_event(GuiEvent::NavigateTab {
-            conv_id: tab_id.to_string(),
-            url: valid_url,
-        });
-        thread::sleep(Duration::from_millis(2200));
-        self.probe(tab_id, overrides, None)
+        let _ = self.navigate_tab(tab_id, &valid_url);
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_secs(8);
+        let mut refreshed = false;
+        let mut last = DomProbeResult {
+            url: valid_url.clone(),
+            diagnostic_note: Some("Probe timed out before page finished loading".into()),
+            ..Default::default()
+        };
+        thread::sleep(Duration::from_millis(800));
+        loop {
+            if let Ok(p) = self.probe(tab_id, overrides, None) {
+                let hydrated = !p.title.trim().is_empty()
+                    || p.input_found
+                    || p.logged_in
+                    || p.login_wall
+                    || p.challenge_wall
+                    || p.rate_limited;
+                last = p;
+                if hydrated && (last.logged_in || last.login_wall || last.challenge_wall || last.rate_limited || start.elapsed() >= Duration::from_millis(2400)) {
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            if !refreshed && start.elapsed() >= Duration::from_secs(4) && last.title.trim().is_empty() && !last.input_found {
+                let _ = self.navigate_tab(tab_id, &valid_url);
+                refreshed = true;
+                thread::sleep(Duration::from_millis(1200));
+            } else {
+                thread::sleep(Duration::from_millis(600));
+            }
+        }
+        Ok(last)
     }
 }
 
@@ -1689,7 +1727,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
         customize_op_lock,
         data_dir: cfg.data_dir.clone(),
     });
-    let scheduler = Scheduler::new(store.clone(), driver);
+    let scheduler = Scheduler::new(store.clone(), driver.clone());
     scheduler.start();
 
     let token = generate_token();
@@ -1704,6 +1742,56 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
         &cfg.data_dir,
         &make_daemon_info(&cfg, bridge_port, token, "webview2"),
     )?;
+
+    // Background boot warmup: pre-load `__login__` tab and hydrate signed-in status so the
+    // first `gemini_probe_dom` / `gemini_health` call sees a ready session instead of a blank tab.
+    {
+        let warm_driver = driver.clone();
+        let warm_store = store.clone();
+        let warm_url = cfg.gemini_base_url.clone();
+        let warm_selectors = cfg.selectors.clone();
+        let _ = thread::Builder::new()
+            .name("gwm-boot-warmup".into())
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(600));
+                if warm_driver.ensure_tab("__login__", &warm_url).is_err() {
+                    return;
+                }
+                let start = std::time::Instant::now();
+                let deadline = start + Duration::from_secs(12);
+                let mut refreshed = false;
+                while std::time::Instant::now() < deadline {
+                    if warm_store.snapshot(bridge_port).logged_in {
+                        return;
+                    }
+                    if let Ok(p) = warm_driver.probe("__login__", &warm_selectors, None) {
+                        let ready = (p.logged_in && !p.login_wall)
+                            || p.login_wall
+                            || p.challenge_wall
+                            || p.rate_limited;
+                        if ready {
+                            warm_store.set_login_state(
+                                p.logged_in && !p.login_wall,
+                                if p.logged_in && !p.login_wall {
+                                    "已登录 / Gemini Web ready".to_string()
+                                } else {
+                                    p.diagnostic_note.clone().unwrap_or_default()
+                                },
+                                Some(p),
+                            );
+                            return;
+                        }
+                        if !refreshed && start.elapsed() >= Duration::from_secs(5) && !p.input_found {
+                            let _ = warm_driver.navigate_tab("__login__", &warm_url);
+                            refreshed = true;
+                            thread::sleep(Duration::from_millis(1200));
+                            continue;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(700));
+                }
+            });
+    }
 
     let mut win_builder = WindowBuilder::new()
         .with_title("Gemini Web MCP · 矢量控制台 & 内置浏览器")

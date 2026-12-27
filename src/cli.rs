@@ -39,7 +39,8 @@ CLI SUBCOMMANDS:
   policy <conv_id> --keep true|false      Agent sets keep_context / auto_delete policy
   delete <conv_id> [--force] [--purge]    Delete remote Gemini chat (artifact backed up first)
   open|focus [conv_id | __login__]        Focus embedded browser tab in Console GUI
-  probe [conv_id] [--url URL]             Run DOM selector probe (or transient https://gemini.google.com/* URL)
+  probe [conv_id] [--url URL] [--refresh] [--no-wait] [--timeout SECS]
+                                          Run DOM probe (auto-waits/auto-refreshes on cold start)
   skills <list|create|delete> [...]       List, create (?skillEditor or upload), or delete Gemini Web skills
   web-mcp <list|add|remove> [...]         List, add, or remove custom remote HTTPS MCP servers
   drive-list [--folder ID] [--query Q]    Read-only Google Drive listing/search via gdrive CLI
@@ -350,7 +351,13 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             dispatch_tool_call(cfg, allow_auto, "gemini_focus_conversation", &json!({ "conv_id": cid }))?
         }
         "probe" => {
-            let mut body = json!({});
+            let mut body = json!({
+                "wait_ready": !has_flag(rest, "--no-wait"),
+                "refresh": has_flag(rest, "--refresh")
+            });
+            if let Some(t) = flag_val_u64(rest, "--timeout")? {
+                body["wait_timeout_secs"] = json!(t);
+            }
             if let Some(u) = flag_val(rest, "--url") {
                 body["url"] = json!(u);
             } else if let Some(cid) = rest.first().filter(|s| !s.starts_with("--")) {

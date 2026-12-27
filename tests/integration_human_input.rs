@@ -1373,6 +1373,19 @@ fn unloaded_blank_tab_probe_does_not_overwrite_logged_in_state() {
     store.set_login_state(false, "loading", Some(blank_loading));
     assert!(store.health_summary(17865, false, 0, false).logged_in);
 
+    // Hydrating composer visible before OneBar account marker mounts must NOT clobber signed-in state.
+    let hydrating_composer = DomProbeResult {
+        title: "Google Gemini".into(),
+        logged_in: false,
+        login_wall: false,
+        challenge_wall: false,
+        rate_limited: false,
+        input_found: true,
+        ..DomProbeResult::default()
+    };
+    store.set_login_state(false, "Prompt input found, but account marker not detected yet", Some(hydrating_composer));
+    assert!(store.health_summary(17865, false, 0, false).logged_in);
+
     // A genuine login_wall MUST still flip logged_in to false.
     let wall = DomProbeResult {
         title: "Sign in".into(),

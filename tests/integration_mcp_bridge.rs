@@ -22,7 +22,7 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     mock.set_response_generator(|_cid, turn, prompt| {
         format!("中文响应第{turn}轮：{prompt} — {}", "长文本内容".repeat(400))
     });
-    let sched = Scheduler::new(store, Arc::new(mock));
+    let sched = Scheduler::new(store, Arc::new(mock.clone()));
     sched.start();
 
     let token = generate_token();
@@ -418,6 +418,31 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     }))
     .unwrap();
     assert_eq!(probe_ok["result"]["isError"], false);
+    // probe_dom waits through transient cold-start warmup probes and supports refresh=true.
+    mock.set_probe_warmup_failures("__login__", 2);
+    let probe_warm = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3222,
+        "method": "tools/call",
+        "params": { "name": "gemini_probe_dom", "arguments": { "conv_id": "__login__" } }
+    }))
+    .unwrap();
+    assert_eq!(probe_warm["result"]["isError"], false);
+    assert_eq!(probe_warm["result"]["structuredContent"]["data"]["logged_in"], true);
+    assert_eq!(probe_warm["result"]["structuredContent"]["page_ready"], true);
+
+    let before_refresh = mock.refresh_calls().len();
+    let probe_ref = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3223,
+        "method": "tools/call",
+        "params": { "name": "gemini_probe_dom", "arguments": { "conv_id": "__login__", "refresh": true } }
+    }))
+    .unwrap();
+    assert_eq!(probe_ref["result"]["isError"], false);
+    assert_eq!(probe_ref["result"]["structuredContent"]["refreshed"], true);
+    assert!(mock.refresh_calls().len() > before_refresh);
+
     let probe_bad = rpc(json!({
         "jsonrpc": "2.0",
         "id": 3221,
@@ -571,7 +596,7 @@ fn http_bridge_handles_100_continue_chunked_and_rejects_invalid_enums() {
     cfg.drive.enabled = false;
     let store = AppStore::new(cfg, "mock").unwrap();
     let mock = MockBrowserDriver::new();
-    let sched = Scheduler::new(store, Arc::new(mock));
+    let sched = Scheduler::new(store, Arc::new(mock.clone()));
     sched.start();
 
     let token = generate_token();

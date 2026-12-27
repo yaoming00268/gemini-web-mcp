@@ -272,12 +272,15 @@ pub fn tool_definitions() -> Value {
     }));
     tools.push(json!({
         "name": "gemini_probe_dom",
-        "description": "Inspect the active or specified Gemini Web tab (or any transient https://gemini.google.com/* url like /usage or /customize/skills?skillEditor) for login state, CAPTCHA/rate-limit banners, matched selectors, and live URL.",
+        "description": "Inspect the active or specified Gemini Web tab (or any transient https://gemini.google.com/* url like /usage or /customize/skills?skillEditor). Automatically waits for SPA hydration (default up to 12s) and auto-refreshes once if blank. IMPORTANT: If logged_in=false while login_wall=false (e.g. 'Prompt input not found yet'), the page is still loading — NOT signed out. Retry with refresh=true instead of concluding Gemini Web is unavailable.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conv_id": { "type": "string" },
-                "url": { "type": "string", "description": "Optional https://gemini.google.com/* URL to probe in a transient tab." }
+                "url": { "type": "string", "description": "Optional https://gemini.google.com/* URL to probe in a transient tab." },
+                "wait_ready": { "type": "boolean", "default": true, "description": "Wait for SPA hydration until signed-in marker or wall appears." },
+                "refresh": { "type": "boolean", "default": false, "description": "Force-reload the tab before probing." },
+                "wait_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 30, "default": 12 }
             }
         }
     }));
@@ -448,7 +451,7 @@ pub fn run_stdio_server(cfg: AppConfig, allow_autostart: bool) -> Result<()> {
                             "name": "gemini-web-mcp",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Abundant-quota high-tier delegation strategy: (1) Gemini Web quota is abundant and output tokens cost far more locally, so aggressively delegate substantial code, UI, refactoring, analysis, and doc subtasks to Gemini Web Task mode (task_mode='task', drive_output='force' or 'auto', with source attachments). (2) Default to higher-tier models: default_model='auto_high' picks neon (Neon High/氖 高) for frontend/UI/CSS/SVG, helium (Helium High/氦 高) for backend/Rust/systems/algorithms, and highest (Ultra/Pro High/氦 高/氖 高) for general tasks. Default concurrency is 6 (max 12). (3) Wait generously and avoid short micro-polls: coding/analysis Task runs commonly take 3–5 minutes; pass timeout_secs=240..300 to gemini_wait_for_conversation (returns IMMEDIATELY on completion and emits notifications/progress when progressToken is present). Only fall back locally on real errors or fallback_recommended=true. (4) Use skills=['name'] to invoke Gemini Web skills via @name, gemini_list_skills/gemini_create_skill/gemini_delete_skill to manage skills, and gemini_list_web_mcps/gemini_add_web_mcp/gemini_remove_web_mcp for custom Web MCP servers."
+                        "instructions": "Abundant-quota high-tier delegation strategy: (1) Gemini Web quota is abundant and output tokens cost far more locally, so aggressively delegate substantial code, UI, refactoring, analysis, and doc subtasks to Gemini Web Task mode (task_mode='task', drive_output='force' or 'auto', with source attachments). (2) Default to higher-tier models: default_model='auto_high' picks neon (Neon High/氖 高) for frontend/UI/CSS/SVG, helium (Helium High/氦 高) for backend/Rust/systems/algorithms, and highest (Ultra/Pro High/氦 高/氖 高) for general tasks. Default concurrency is 6 (max 12). (3) Wait generously and avoid short micro-polls: coding/analysis Task runs commonly take 3–5 minutes; pass timeout_secs=240..300 to gemini_wait_for_conversation (returns IMMEDIATELY on completion and emits notifications/progress when progressToken is present). Only fall back locally on real errors or fallback_recommended=true. (4) Do NOT mistake cold-start loading for being offline: gemini_probe_dom auto-waits (12s) and auto-refreshes blank tabs. If logged_in=false with login_wall=false ('Prompt input not found yet'), retry gemini_probe_dom(refresh=true) instead of giving up. (5) Use skills=['name'] to invoke Gemini Web skills via @name, gemini_list_skills/gemini_create_skill/gemini_delete_skill to manage skills, and gemini_list_web_mcps/gemini_add_web_mcp/gemini_remove_web_mcp for custom Web MCP servers."
                     }
                 })
             }
