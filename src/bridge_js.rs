@@ -42,14 +42,47 @@ function isNotHidden(el) {
   const st = window.getComputedStyle(el);
   return st.display !== 'none' && st.visibility !== 'hidden';
 }
-function firstMatch(selectors) {
+function queryAllDeep(sel, root = document) {
+  const out = [];
+  const seen = new Set();
+  const stack = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || !cur.querySelectorAll) continue;
+    try {
+      for (const n of cur.querySelectorAll(sel)) {
+        if (!seen.has(n)) {
+          seen.add(n);
+          out.push(n);
+        }
+      }
+    } catch (_) {}
+    try {
+      for (const el of cur.querySelectorAll('*')) {
+        if (el.shadowRoot) stack.push(el.shadowRoot);
+      }
+    } catch (_) {}
+  }
+  return out;
+}
+function firstMatch(selectors, allowHiddenFallback = false) {
   for (const sel of selectors) {
     try {
-      const nodes = document.querySelectorAll(sel);
+      const nodes = queryAllDeep(sel);
       for (const n of nodes) {
         if (isVisible(n)) return { el: n, selector: sel };
       }
     } catch (_) {}
+  }
+  if (allowHiddenFallback) {
+    for (const sel of selectors) {
+      try {
+        const nodes = queryAllDeep(sel);
+        for (const n of nodes) {
+          if (isNotHidden(n)) return { el: n, selector: sel + ':hidden-tab' };
+        }
+      } catch (_) {}
+    }
   }
   return null;
 }
@@ -64,7 +97,7 @@ function findInput() {
     'textarea[aria-label*="输入"]',
     'textarea'
   ];
-  return firstMatch(sels);
+  return firstMatch(sels, true);
 }
 function readComposerText(el) {
   if (!el) return '';
@@ -88,17 +121,26 @@ function findSendBtn() {
   }
   for (const sel of sels) {
     try {
-      const nodes = document.querySelectorAll(sel);
+      const nodes = queryAllDeep(sel);
       for (const n of nodes) {
         if (isVisible(n) && !isNonSendAction(n)) return { el: n, selector: sel };
       }
     } catch (_) {}
   }
-  const btns = document.querySelectorAll('button');
+  const btns = queryAllDeep('button');
   for (const b of btns) {
     if (!isVisible(b) || isNonSendAction(b)) continue;
     const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
     if (label.includes('send') || label.includes('发送')) return { el: b, selector: 'text-fallback:send' };
+  }
+  // Hidden WebView2 tab fallback (put_IsVisible(false) may report zero rect / paused opacity).
+  for (const sel of sels) {
+    try {
+      const nodes = queryAllDeep(sel);
+      for (const n of nodes) {
+        if (isNotHidden(n) && !isNonSendAction(n)) return { el: n, selector: sel + ':hidden-tab' };
+      }
+    } catch (_) {}
   }
   return null;
 }
@@ -190,11 +232,35 @@ function findStopBtn() {
   const sels = [
     ...OV.stop,
     'button.stop-button',
+    'button[data-test-id*="stop" i]',
     'button[aria-label*="Stop" i]',
     'button[aria-label*="停止"]',
-    'button[aria-label*="Cancel" i]'
+    'button[aria-label*="Cancel" i]',
+    'button[mattooltip*="Stop" i]',
+    'button[mattooltip*="停止"]'
   ];
-  return firstMatch(sels);
+  const isUnrelatedStop = el => {
+    if (!el) return true;
+    if (el.closest('nav, aside, bard-sidenav, [role="dialog"]')) return true;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return true;
+    return false;
+  };
+  for (const sel of sels) {
+    try {
+      for (const n of queryAllDeep(sel)) {
+        if (isVisible(n) && !isUnrelatedStop(n)) return { el: n, selector: sel };
+      }
+    } catch (_) {}
+  }
+  // Hidden WebView2 tab fallback (put_IsVisible(false) may suppress getBoundingClientRect/opacity).
+  for (const sel of sels) {
+    try {
+      for (const n of queryAllDeep(sel)) {
+        if (isNotHidden(n) && !isUnrelatedStop(n)) return { el: n, selector: sel + ':hidden-tab' };
+      }
+    } catch (_) {}
+  }
+  return null;
 }
 function findModeBtn() {
   const primary = [
@@ -211,7 +277,7 @@ function findModeBtn() {
   };
   for (const sel of primary) {
     try {
-      for (const n of document.querySelectorAll(sel)) {
+      for (const n of queryAllDeep(sel)) {
         if (isVisible(n) && !isUploadBtn(n)) return { el: n, selector: sel };
       }
     } catch (_) {}
@@ -219,8 +285,23 @@ function findModeBtn() {
   const fallback = ['button[aria-label*="Tools" i]', 'button[aria-label*="工具"]'];
   for (const sel of fallback) {
     try {
-      for (const n of document.querySelectorAll(sel)) {
+      for (const n of queryAllDeep(sel)) {
         if (isVisible(n) && !isUploadBtn(n)) return { el: n, selector: sel };
+      }
+    } catch (_) {}
+  }
+  // Hidden WebView2 tab fallback.
+  for (const sel of primary) {
+    try {
+      for (const n of queryAllDeep(sel)) {
+        if (isNotHidden(n) && !isUploadBtn(n)) return { el: n, selector: sel + ':hidden-tab' };
+      }
+    } catch (_) {}
+  }
+  for (const sel of fallback) {
+    try {
+      for (const n of queryAllDeep(sel)) {
+        if (isNotHidden(n) && !isUploadBtn(n)) return { el: n, selector: sel + ':hidden-tab' };
       }
     } catch (_) {}
   }
@@ -238,7 +319,7 @@ function findResponses() {
   ];
   for (const sel of sels) {
     try {
-      const all = Array.from(document.querySelectorAll(sel));
+      const all = queryAllDeep(sel);
       const vis = all.filter(isVisible);
       if (vis.length > 0) return { nodes: vis, selector: sel };
       // Background/hidden WebView2 tabs may pause opacity/layout transitions while DOM text is populated.
@@ -560,17 +641,15 @@ pub fn js_pick_open_menu_mode(mode: &TaskMode) -> String {
     let candidates = json!(mode.candidate_labels());
     format!(
         r#"(() => {{
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {COMMON_HELPERS}
   const labels = {candidates};
-  function isVisible(el) {{
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
-  }}
-  const items = document.querySelectorAll('[role="menuitem"], [role="option"], [role="radio"], mat-option, [role="listbox"] button, .cdk-overlay-pane button');
+  const all = queryAllDeep('[role="menuitem"], [role="option"], [role="radio"], mat-option, [role="listbox"] button, .cdk-overlay-pane button');
+  const vis = all.filter(isVisible);
+  const items = vis.length > 0 ? vis : all.filter(isNotHidden);
   for (const label of labels) {{
     const l = String(label).toLowerCase();
     for (const el of items) {{
-      if (!isVisible(el)) continue;
       const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim().toLowerCase();
       if (txt === l || (txt.length <= 56 && txt.includes(l))) {{
         el.click();
@@ -651,15 +730,13 @@ pub fn js_pick_model_option(model_raw: &str) -> String {
         .any(|t| req_lower.contains(t));
     format!(
         r#"(() => {{
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {COMMON_HELPERS}
   const labels = {candidates};
   const wantsLow = {wants_low};
-  function isVisible(el) {{
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
-  }}
-  const items = Array.from(document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"], [role="radio"], mat-option, [role="listbox"] button, .cdk-overlay-pane button, .cdk-overlay-pane [tabindex="0"]'))
-    .filter(isVisible);
+  const all = queryAllDeep('[role="menuitemradio"], [role="menuitem"], [role="option"], [role="radio"], mat-option, [role="listbox"] button, .cdk-overlay-pane button, .cdk-overlay-pane [tabindex="0"]');
+  const vis = all.filter(isVisible);
+  const items = vis.length > 0 ? vis : all.filter(isNotHidden);
   const seen = [];
   for (const el of items) {{
     const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
@@ -854,7 +931,7 @@ pub fn js_typing_step(overrides: &SelectorOverrides, step: &TypingStep) -> Strin
     }} catch (_) {{}}
     el.dispatchEvent(ev);
     const after = readVal();
-    if (after.length > before.length || after.includes(txt)) handled = true;
+    if (ev.defaultPrevented || after.length > before.length || after.includes(txt)) handled = true;
   }} catch (_) {{}}
   if (!handled) {{
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
@@ -1428,13 +1505,13 @@ pub fn js_count_attachments(overrides: &SelectorOverrides) -> String {
   const seen = new Set();
   for (const sel of sels) {{
     try {{
-      for (const el of document.querySelectorAll(sel)) {{
+      for (const el of queryAllDeep(sel)) {{
         if (el.closest('model-response, user-query, nav, aside, bard-sidenav')) continue;
         if (isNotHidden(el)) seen.add(el);
       }}
     }} catch (_) {{}}
   }}
-  const busy = Array.from(document.querySelectorAll('input-area-v2 [role="progressbar"], input-area-v2 mat-progress-bar, input-area-v2 mat-spinner, uploader-file-preview [role="progressbar"]'))
+  const busy = queryAllDeep('input-area-v2 [role="progressbar"], input-area-v2 mat-progress-bar, input-area-v2 mat-spinner, uploader-file-preview [role="progressbar"]')
     .some(el => isNotHidden(el));
   const send = findSendBtn();
   const sendReady = !!(send && !send.el.disabled && send.el.getAttribute('aria-disabled') !== 'true');
@@ -1499,7 +1576,7 @@ pub fn js_attach_file(
     return JSON.stringify({{ ok: true, method: 'drop_event' }});
   }}
   if (tier === 'file_input') {{
-    const inputs = Array.from(document.querySelectorAll('input[type="file"]'))
+    const inputs = queryAllDeep('input[type="file"]')
       .filter(n => !n.closest('model-response, user-query, nav, aside, bard-sidenav'));
     const isImg = mimeType.startsWith('image/');
     const chosen = inputs.find(n => {{
@@ -2336,45 +2413,92 @@ pub fn js_open_add_web_mcp_dialog() -> String {
     )
 }
 
-/// Fill the custom MCP server dialog/form WITHOUT ever echoing secret values back.
+/// Step 1 (optional): expand the "Advanced / 高级" section of the custom MCP dialog so Angular
+/// mounts secret/OAuth input controls before credential delivery.
+pub fn js_expand_web_mcp_advanced() -> String {
+    format!(
+        r#"(() => {{
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {COMMON_HELPERS}
+  {ANGULAR_SET_VALUE_HELPER}
+  const scope = document.querySelector('[role="dialog"], mat-dialog-container, .cdk-overlay-pane') || document;
+  const toggles = Array.from(scope.querySelectorAll('button, [role="button"], mat-expansion-panel-header, summary'))
+    .filter(isNotHidden);
+  const adv = toggles.find(el => /高级|advanced|show more|展开/i.test(String(el.innerText || el.getAttribute('aria-label') || '')));
+  if (adv) {{
+    clickMouse(adv);
+    return JSON.stringify({{ expanded: true }});
+  }}
+  return JSON.stringify({{ expanded: false }});
+}})()"#
+    )
+}
+
+/// Step 2 (when credentials are supplied): install a one-shot WebView2 `chrome.webview` message
+/// receiver authenticated by `nonce` so `client_id` / `client_secret` / `bearer_token` are delivered
+/// via `PostWebMessageAsJson` rather than embedded as plaintext literals in `ExecuteScript` source.
+pub fn js_install_web_mcp_secret_receiver(nonce: &str) -> String {
+    let nonce_lit = js_str(nonce);
+    format!(
+        r#"(() => {{
+  const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {COMMON_HELPERS}
+  {ANGULAR_SET_VALUE_HELPER}
+  const nonce = {nonce_lit};
+  window.__gwmMcpSecretMatched = window.__gwmMcpSecretMatched || {{}};
+  window.__gwmMcpSecretMatched[nonce] = [];
+  if (!window.chrome || !window.chrome.webview || !window.chrome.webview.addEventListener) {{
+    return JSON.stringify({{ ok: false, error: 'chrome.webview messaging bridge unavailable' }});
+  }}
+  const onMsg = (ev) => {{
+    const msg = ev && ev.data;
+    if (!msg || msg.__gwm_mcp_secret_nonce !== nonce) return;
+    window.chrome.webview.removeEventListener('message', onMsg);
+    const scope = document.querySelector('[role="dialog"], mat-dialog-container, .cdk-overlay-pane') || document;
+    const inputs = Array.from(scope.querySelectorAll('input[type="url"], input[type="text"], input[type="password"], input:not([type]), textarea'))
+      .filter(el => isNotHidden(el) && !el.disabled && !el.readOnly && !el.closest('nav, aside, bard-sidenav'));
+    const cidEl = inputs.find(el => /client[_\s-]*id|客户端\s*id/.test(labelForField(el)));
+    const csecEl = inputs.find(el => el.type === 'password' || /client[_\s-]*secret|客户端密钥|secret/.test(labelForField(el)));
+    const tokEl = inputs.find(el => el !== csecEl && /token|bearer|令牌|api[_\s-]*key/.test(labelForField(el)));
+    const matched = [];
+    if (typeof msg.client_id === 'string' && cidEl && setAngularValue(cidEl, msg.client_id)) matched.push('client_id');
+    if (typeof msg.client_secret === 'string' && csecEl && setAngularValue(csecEl, msg.client_secret)) matched.push('client_secret');
+    if (typeof msg.bearer_token === 'string' && tokEl && setAngularValue(tokEl, msg.bearer_token)) matched.push('bearer_token');
+    window.__gwmMcpSecretMatched[nonce] = matched;
+  }};
+  window.chrome.webview.addEventListener('message', onMsg);
+  return JSON.stringify({{ ok: true }});
+}})()"#
+    )
+}
+
+/// Fill the non-secret fields of the custom MCP server dialog/form and submit.
+/// Secret values are NEVER interpolated into this eval script (they arrive via `PostWebMessageAsJson`).
 pub fn js_fill_add_web_mcp_form(
     server_url: &str,
     name: Option<&str>,
     description: Option<&str>,
-    client_id: Option<&str>,
-    client_secret: Option<&str>,
-    bearer_token: Option<&str>,
+    secret_nonce: Option<&str>,
 ) -> String {
     let url_lit = js_str(server_url);
     let name_lit = name.map(js_str).unwrap_or_else(|| "null".into());
     let desc_lit = description.map(js_str).unwrap_or_else(|| "null".into());
-    let cid_lit = client_id.map(js_str).unwrap_or_else(|| "null".into());
-    let csec_lit = client_secret.map(js_str).unwrap_or_else(|| "null".into());
-    let tok_lit = bearer_token.map(js_str).unwrap_or_else(|| "null".into());
-    let needs_adv = client_id.is_some() || client_secret.is_some() || bearer_token.is_some();
+    let nonce_lit = secret_nonce.map(js_str).unwrap_or_else(|| "null".into());
     format!(
         r#"(() => {{
-  {COMMON_HELPERS}
   const OV = {{ input: [], send: [], stop: [], resp: [], mode: [], newChat: [] }};
+  {COMMON_HELPERS}
   {ANGULAR_SET_VALUE_HELPER}
-  const needsAdv = {needs_adv};
-  if (needsAdv) {{
-    const toggles = Array.from(document.querySelectorAll('button, [role="button"], mat-expansion-panel-header, summary'))
-      .filter(isVisible);
-    const adv = toggles.find(el => /高级|advanced|show more|展开/i.test(String(el.innerText || el.getAttribute('aria-label') || '')));
-    if (adv) clickMouse(adv);
-  }}
   const scope = document.querySelector('[role="dialog"], mat-dialog-container, .cdk-overlay-pane') || document;
-  const inputs = Array.from(scope.querySelectorAll('input[type="url"], input[type="text"], input[type="password"], input:not([type]), textarea'))
-    .filter(el => isVisible(el) && !el.disabled && !el.readOnly && !el.closest('nav, aside, bard-sidenav'));
+  const allInputs = Array.from(scope.querySelectorAll('input[type="url"], input[type="text"], input[type="password"], input:not([type]), textarea'))
+    .filter(el => !el.disabled && !el.readOnly && !el.closest('nav, aside, bard-sidenav'));
+  const visInputs = allInputs.filter(isVisible);
+  const inputs = visInputs.length > 0 ? visInputs : allInputs.filter(isNotHidden);
 
   const urlEl = inputs.find(el => el.type === 'url' || /mcp|url|网址|服务器|server|endpoint/.test(labelForField(el)))
     || inputs.find(el => el.tagName === 'INPUT' && el.type !== 'password');
   const nameEl = inputs.find(el => el !== urlEl && /名称|\bname\b|标题|\btitle\b/.test(labelForField(el)));
   const descEl = inputs.find(el => el !== urlEl && el !== nameEl && /描述|简介|description/.test(labelForField(el)));
-  const cidEl = inputs.find(el => /client[_\s-]*id|客户端\s*id/.test(labelForField(el)));
-  const csecEl = inputs.find(el => el.type === 'password' || /client[_\s-]*secret|客户端密钥|secret/.test(labelForField(el)));
-  const tokEl = inputs.find(el => el !== csecEl && /token|bearer|令牌|api[_\s-]*key/.test(labelForField(el)));
 
   const matched = [];
   if (urlEl && setAngularValue(urlEl, {url_lit})) matched.push('server_url');
@@ -2382,14 +2506,18 @@ pub fn js_fill_add_web_mcp_form(
   if (nv !== null && nameEl && setAngularValue(nameEl, nv)) matched.push('name');
   const dv = {desc_lit};
   if (dv !== null && descEl && setAngularValue(descEl, dv)) matched.push('description');
-  const cv = {cid_lit};
-  if (cv !== null && cidEl && setAngularValue(cidEl, cv)) matched.push('client_id');
-  const sv = {csec_lit};
-  if (sv !== null && csecEl && setAngularValue(csecEl, sv)) matched.push('client_secret');
-  const tv = {tok_lit};
-  if (tv !== null && tokEl && setAngularValue(tokEl, tv)) matched.push('bearer_token');
 
-  const btns = Array.from(scope.querySelectorAll('button, [role="button"]')).filter(isVisible);
+  const nonce = {nonce_lit};
+  if (nonce !== null && window.__gwmMcpSecretMatched && Array.isArray(window.__gwmMcpSecretMatched[nonce])) {{
+    for (const f of window.__gwmMcpSecretMatched[nonce]) {{
+      if (!matched.includes(f)) matched.push(f);
+    }}
+    delete window.__gwmMcpSecretMatched[nonce];
+  }}
+
+  const allBtns = Array.from(scope.querySelectorAll('button, [role="button"]'));
+  const visBtns = allBtns.filter(isVisible);
+  const btns = visBtns.length > 0 ? visBtns : allBtns.filter(isNotHidden);
   const avail = btns.map(b => String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 20);
   const submit = btns.find(b => {{
     const t = String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();

@@ -12,12 +12,12 @@
    - `typing.rs`: 기본 `paste`(베지어 이동 + `ClipboardEvent('paste')` 전송, 약 1초)를 사용하며, 선택적 `natural` / `fast` / `careful` 입력 리듬(IME 청크, 오타 교정)도 그대로 지원합니다.
    - `humanizer.rs`: 코드 블록, 인라인 코드, URL을 원형 그대로 유지하는 `none` / `light` / `natural` 모드.
    - 상위 티어 `model` 라우팅(기본 `auto_high`: 프론트엔드/UI/SVG는 `neon` → `Neon High`/`氖 高`, 백엔드/Rust/시스템은 `helium` → `Helium High`/`氦 高`, 일반 작업은 `highest`, `auto`는 현재 모델 유지)과 `task`(`对话 | 任务` 토글, 사이드바 `/agent`와 분리), `agent`, `deep_research`, `canvas`, `thinking`, `pro`, `flash`, `fast`, `default` 이중언어 자동 전환을 지원합니다.
-   - **Gemini Web 스킬(`@skill_name`) 및 커스텀 Web MCP**: `skills: [...]` 비파괴 멘션 호출, `gemini_list_skills` / `gemini_create_skill`(`?skillEditor` 또는 업로드) / `gemini_delete_skill`, 커스텀 HTTPS MCP 앱 관리(`gemini_list_web_mcps` / `gemini_add_web_mcp` / `gemini_remove_web_mcp`, 비밀값 로그/반환 금지), `gemini_probe_dom(url=...)`을 지원합니다.
-   - 출력 수집은 정상 가시 DOM(코드 펜스 복원)과 정식 Google Drive 내보내기만 사용합니다.
+   - **Gemini Web 스킬(`@skill_name`) 및 커스텀 Web MCP**: `skills: [...]` 비파괴 멘션 호출, `gemini_list_skills` / `gemini_create_skill`(`?skillEditor` 또는 업로드) / `gemini_delete_skill`, 커스텀 HTTPS MCP 앱 관리(`gemini_list_web_mcps` / `gemini_add_web_mcp`: 비밀값은 WebView2 `PostWebMessageAsJson`으로 전달되어 JS 삽입·로그·반환을 방지 / `gemini_remove_web_mcp`), `gemini_probe_dom(url=...)`을 지원합니다.
+   - 출력 수집은 정상 가시 DOM(코드 펜스 복원)과 정식 Google Drive 내보내기만 사용하며, Stop / Input / Mode / Model 탐지에 Shadow DOM(`queryAllDeep`) 및 숨겨진 탭 폴백을 적용했습니다.
 2. **병렬 DAG 스케줄링 & 크래시 방지 정리**
-   - `depends_on` 의존성 순서 제어(순환 감지·상위 출력 주입) 및 동시 실행 슬롯 제한(기본 `6`, 범위 `1–12`, 시작 지터 적용).
+   - `parent_task_id` 단위로 엄격히 격리된 `depends_on` 의존성 순서 제어(순환 감지·다단계 전이 실패 전파·`upstream_mode`: `summary` | `attach_artifact` | `drive_link` 선택 지원) 및 동시 실행 슬롯 제한(기본 `6`, 범위 `1–12`, 시작 지터 적용).
    - **원격 삭제 전 영구 저장**: 결과물을 로컬에 저장하고 SHA-256 검증을 마친 뒤에만 원격 대화를 삭제합니다.
-   - **대화별 유지 정책은 에이전트가 결정**: `keep_context: false`(기본)는 수집 직후 원격 대화를 삭제해 브라우저 부하를 줄이고, `keep_context: true`는 실시간 `gemini_url`을 유지해 `gemini_send_followup`으로 후속 질문을 이어갈 수 있습니다. `gemini_set_context_policy` / `gemini_delete_conversation`으로 언제든 전환 가능합니다.
+   - **대화별 유지 정책은 에이전트가 결정**: `keep_context: false`(기본)는 수집 직후 원격 대화를 삭제해 브라우저 부하를 줄이고, `keep_context: true`는 실시간 `gemini_url`을 유지해 `gemini_send_followup`으로 후속 질문을 이어갈 수 있습니다. `gemini_set_context_policy` / `gemini_delete_conversation`으로 전환·삭제하며, `gemini_cancel_conversation`으로 즉시 중단하거나 `gemini_retry_conversation`으로 재실행할 수 있습니다.
 3. **내장 Edge WebView2 브라우저(기본 헤드리스 데몬)**
    - Playwright, Selenium, `--enable-automation`, 헤드리스 Chrome 미사용.
    - 공유 영구 WebView2 프로필로 Google 로그인, 2FA/CAPTCHA 해결, 각 대화 링크 확인 지원.
@@ -25,11 +25,11 @@
 4. **순수 SVG 벡터 콘솔 GUI**
    - 외부 CDN/비트맵 없이 인터랙티브 DAG, 동시성/수집 링 게이지, 타이핑 간격 파형 및 베지어 궤적 그래프, 대화 풀 카드, 자연화 미리보기, Google Drive 수집 패널, 설정 및 MCP 스니펫을 제공합니다.
 5. **첨부 파일, Google Drive 수집 & 경량 API**
-   - 로컬 파일(`--attach`), 이미지(`--image`), WebView2로 가져온 Drive 파일(`--drive-file`), Drive 링크(`--drive-link`) 전송 지원. `ClipboardEvent('paste')`를 우선 시도하고 실패 시 `DragEvent('drop')` → `<input type="file">`로 자동 폴백합니다.
+   - 로컬 파일(`--attach`), 자동 패키징 디렉터리(`attach_dirs` / `--attach-dir`), 이미지(`--image`), WebView2로 가져온 Drive 파일(`--drive-file`), Drive 링크(`--drive-link`) 전송을 지원하며, `strict_attachments`(`--strict-attachments`)로 첨부 실패 시 즉시 오류를 반환할 수 있습니다. `ClipboardEvent('paste')`를 우선 시도하고 실패 시 `DragEvent('drop')` → `<input type="file">`로 자동 폴백합니다.
    - Gemini 응답 어디에 있든 Google Drive / Docs 링크(일반 URL, 공백 없는 한중일 문장, Markdown 링크, `<a href>`, `google.com/url?q=` 리디렉션, open shadow DOM)를 추출하며, 내보낼 수 없는 폴더 링크는 건너뜁니다.
-   - `drive.rs`는 로컬 `gdrive` CLI(읽기 전용 우선, `empty-trash` 미호출)를 래핑하며 전역/TUN 프록시 없이 하위 프로세스에만 `drive.proxy`를 주입할 수 있습니다. 명시적 Drive/Docs URL·ID는 내장 WebView2 세션에서 직접 내보내기(`fetch_drive_via_webview`)도 지원합니다.
-   - `gemini_health`, `gemini_list_conversations`(기본 `limit=20`) 및 주요 변경 엔드포인트는 **기본적으로 요약만** 반환하며, `wait`는 기본 **240s**(기본 상한 **300s**, 최대 **600s**)로 완료 즉시 반환하고 `progressToken` 제공 시 MCP `notifications/progress`를 전송하며 실제 `waited_secs`, `timeout_cap_secs`, `next_action`, `fallback`을 반환합니다.
-   - 성능 및 메모리 최적화: 숨겨진 WebView2 탭 GPU 렌더링 중지(`put_IsVisible(false)`), 창 숨김 시 콘솔 JSON 푸시 중지, `__drive__` 임시 탭 수집 후 자동 종료, `state.json` 컴팩트 JSON 및 변경 시에만 디스크 쓰기, 적응형 폴링 간격, 턴별 아티팩트(`<conv_id>_t<N>.md`), 비-Docs `/file/d/` 네이티브 WebView2 다운로드 및 오류 페이지 차단을 적용했습니다.
+   - `drive.rs`는 로컬 `gdrive` CLI(읽기 전용 우선, `empty-trash` 미호출; `cmd.exe` 확장을 피하기 위해 네이티브 `gdrive*.exe`를 우선 탐색하고 타임아웃을 적용)를 래핑하며 전역/TUN 프록시 없이 하위 프로세스에만 `drive.proxy`를 주입할 수 있습니다. 명시적 Drive/Docs URL·ID는 내장 WebView2 세션에서 직접 내보내기(`fetch_drive_via_webview`)도 지원합니다.
+   - `gemini_health`, `gemini_list_conversations`(기본 `limit=20`) 및 주요 변경 엔드포인트(`submit` / `batch` / `wait` / `followup` / `collect` / `policy` / `cancel` / `retry` / `delete`)는 **기본적으로 요약만**(`response_preview` 및 `attachment_results` 포함) 반환하며, `wait`는 기본 **240s**(기본 상한 **300s**, 최대 **600s**)로 완료 즉시 반환하고 `progressToken` 제공 시 MCP `notifications/progress`를 전송하며 실제 `waited_secs`, `timeout_cap_secs`, `next_action`, `fallback`을 반환합니다.
+   - **병렬 MCP stdio 및 안정성 최적화**: 제한된 워커 스레드로 헤드오브라인 블로킹을 제거하고, 모든 대기 호출에서 `notifications/cancelled`를 지원하며(`progressToken` 불필요), `gemini_update_config` 변경을 실시간 반영하고 `state.json` 대용량 응답을 압축 저장 후 투명하게 복원합니다. 숨겨진 WebView2 탭 GPU 렌더링 중지(`put_IsVisible(false)`) 상태에서도 콜드 탭 `gemini_screenshot`을 정상 캡처하며, 창 숨김 시 콘솔 JSON 푸시 중지, `__drive__` 임시 탭 자동 종료, 적응형 폴링 간격, 턴별 아티팩트(`<conv_id>_t<N>.md`), 비-Docs `/file/d/` 네이티브 WebView2 다운로드 및 오류 페이지 차단을 적용했습니다.
 
 ## 설치 방법
 
@@ -138,9 +138,12 @@ MCP 클라이언트 설정 파일에 아래 항목을 추가하세요(경로는 
 # 자연화 및 타이핑 리듬 드라이런
 .\target\release\gemini-web-mcp.exe cli preview --prompt "아키텍처 트레이드오프 정리" --humanize light --typing natural
 
-# 파일, 이미지, Drive 파일, Drive 링크를 첨부해 작업 모드 실행
+# 파일, 자동 패키징 디렉터리, 이미지, Drive 파일, Drive 링크를 첨부해 작업 모드 실행
+.\target\release\gemini-web-mcp.exe cli modes
 .\target\release\gemini-web-mcp.exe cli submit --mode task `
   --attach .\notes.md `
+  --attach-dir .\src `
+  --strict-attachments `
   --image .\diagram.png `
   --drive-file "https://docs.google.com/document/d/<FILE_ID>/edit" `
   --drive-link "https://drive.google.com/file/d/<FILE_ID>/view" `
@@ -151,6 +154,11 @@ MCP 클라이언트 설정 파일에 아래 항목을 추가하세요(경로는 
 .\target\release\gemini-web-mcp.exe cli send <conv_id> --wait --prompt "오류 처리 전략 확장"
 .\target\release\gemini-web-mcp.exe cli policy <conv_id> --keep false
 .\target\release\gemini-web-mcp.exe cli delete <conv_id>
+
+# 제어 및 시각 진단
+.\target\release\gemini-web-mcp.exe cli cancel <conv_id>
+.\target\release\gemini-web-mcp.exe cli retry <conv_id> --reset-remote --wait
+.\target\release\gemini-web-mcp.exe cli screenshot [conv_id] --out debug.png
 
 # 병렬 DAG 배치
 .\target\release\gemini-web-mcp.exe cli batch --file subtasks.json --wait
@@ -164,27 +172,37 @@ MCP 클라이언트 설정 파일에 아래 항목을 추가하세요(경로는 
 .\target\release\gemini-web-mcp.exe cli probe
 ```
 
-## MCP 도구 목록(17개)
+## MCP 도구 목록(27개)
 
 | 도구 | 설명 |
 | --- | --- |
 | `gemini_health` | daemon, 로그인, 슬롯, 최신 DOM 진단, Drive 상태(기본 요약; `include_conversations`, `events_limit`, `include_config`, `full` 지원) |
-| `gemini_list_modes` | 지원 모드, 자연화 단계, 타이핑 프리셋 목록 |
-| `gemini_preview_humanize` | 자연화 및 타이핑 텔레메트리 드라이런 |
-| `gemini_submit_subtask` | 단일 하위 작업 전송(`task_mode`, `keep_context`, `drive_output`, `attachments`, `wait`) |
+| `gemini_list_modes` | 지원 작업 모드, 모델 별칭, 자연화 단계, 타이핑 프리셋, 동시성/대기 기본값 목록 |
+| `gemini_preview_humanize` | 자연화, 모델 추천, 첨부 누락 검사 및 타이핑 텔레메트리 드라이런 |
+| `gemini_submit_subtask` | 단일 하위 작업 전송(`task_mode`, `model`, `skills`, `attachments`, `attach_dirs`, `strict_attachments`, `upstream_mode`, `keep_context`, `drive_output`, `wait`) |
 | `gemini_batch_dispatch` | 병렬 DAG 배치 전송(`parent_task_id`, `subtasks[]`, `wait_all`) |
 | `gemini_list_conversations` | 대화 요약 목록(`parent_task_id`, `state`, `include_details` 지원) |
-| `gemini_get_conversation` | 단일 대화 상세 조회(페이지네이션·텔레메트리 지원) |
-| `gemini_wait_for_conversation` | 단일 대화 또는 배치 완료 대기 |
-| `gemini_send_followup` | 유지된 대화에 후속 메시지 전송 |
+| `gemini_get_conversation` | 단일 대화 상세 조회(페이지네이션·텔레메트리·아티팩트 투명 복원 지원) |
+| `gemini_wait_for_conversation` | 단일 대화 또는 배치 완료 대기(`notifications/progress` 및 취소 지원) |
+| `gemini_send_followup` | 유지된 대화에 후속 메시지 전송(별도 지정 없으면 기존 모델 유지) |
+| `gemini_cancel_conversation` | 대기·실행 중인 대화를 즉시 중단하고 WebView2 탭 슬롯 해제 |
+| `gemini_retry_conversation` | 실패/크래시/취소/제한 중지 대화 재실행(`reset_remote`, `prompt`, `wait` 지원) |
 | `gemini_collect_result` | 로컬 수집 및 SHA-256 백업 강제 실행 |
 | `gemini_set_context_policy` | `keep_context` / `auto_delete_on_collect` 전환 |
 | `gemini_delete_conversation` | 원격 대화 삭제(로컬 기록 삭제 선택 가능) |
 | `gemini_focus_conversation` | GUI에서 대화 탭 또는 `__login__` 포커스 |
-| `gemini_probe_dom` | DOM 셀렉터 및 로그인/CAPTCHA/제한 상태 진단 |
+| `gemini_window` | 콘솔 창 표시/숨김 또는 daemon 종료 |
+| `gemini_screenshot` | WebView2 PNG 스크린샷을 MCP `image` 블록으로 반환 |
+| `gemini_probe_dom` | DOM 셀렉터 및 로그인/CAPTCHA/제한 상태 진단(`https://gemini.google.com/*` 지정 가능) |
+| `gemini_list_skills` | Gemini Web 스킬 목록 조회 |
+| `gemini_create_skill` | Gemini Web 스킬 생성(`?skillEditor` 또는 업로드) |
+| `gemini_delete_skill` | Gemini Web 스킬 삭제 |
+| `gemini_list_web_mcps` | 연결된 앱(`/customize/connectors`)의 커스텀 HTTPS MCP 목록 조회 |
+| `gemini_add_web_mcp` | 커스텀 HTTPS MCP 추가(비밀값은 `PostWebMessageAsJson` 전달, 비출력) |
+| `gemini_remove_web_mcp` | 커스텀 HTTPS MCP 삭제 |
 | `gemini_drive_list` | `gdrive` CLI 읽기 전용 목록/검색 |
 | `gemini_drive_collect` | Drive/Docs 결과물 수집(WebView2 직접 내보내기 또는 `gdrive` CLI) |
-| `gemini_update_config` | 런타임 설정 조회/변경 |
+| `gemini_update_config` | 런타임 설정 조회/변경(MCP 워커 실시간 반영) |
 
 ## 업데이트 및 제거
 

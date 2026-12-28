@@ -126,6 +126,7 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
         "auto" | "default" | "keep" => Vec::new(),
         "neon" | "neon_high" | "氖" | "氖高" | "frontend" | "ui" => vec![
             "Neon High",
+            "Neon 高",
             "氖 高",
             "氖高",
             "Neon Pro",
@@ -137,8 +138,10 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
         .collect(),
         "neon_xhigh" | "氖超高" => vec![
             "Neon XHigh",
+            "Neon 超高",
             "氖 超高",
             "Neon High",
+            "Neon 高",
             "氖 高",
             "Neon",
             "氖",
@@ -148,6 +151,7 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
         .collect(),
         "helium" | "helium_high" | "氦" | "氦高" | "he" | "backend" => vec![
             "Helium High",
+            "Helium 高",
             "氦 高",
             "氦高",
             "Helium Pro",
@@ -159,8 +163,10 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
         .collect(),
         "helium_xhigh" | "氦超高" => vec![
             "Helium XHigh",
+            "Helium 超高",
             "氦 超高",
             "Helium High",
+            "Helium 高",
             "氦 高",
             "Helium",
             "氦",
@@ -171,7 +177,11 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
         "highest" | "best" | "max" | "high" | "ultra" | "pro_high" => vec![
             "Ultra",
             "Pro High",
+            "Helium High",
+            "Helium 高",
             "氦 高",
+            "Neon High",
+            "Neon 高",
             "氖 高",
             "3 Pro",
             "2.5 Pro",
@@ -184,11 +194,11 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
         .into_iter()
         .map(String::from)
         .collect(),
-        "hydrogen" | "氢" => vec!["Hydrogen High", "氢 高", "Hydrogen", "氢"]
+        "hydrogen" | "氢" => vec!["Hydrogen High", "Hydrogen 高", "氢 高", "Hydrogen", "氢"]
             .into_iter()
             .map(String::from)
             .collect(),
-        "carbon" | "碳" => vec!["Carbon High", "碳 高", "Carbon", "碳"]
+        "carbon" | "碳" => vec!["Carbon High", "Carbon 高", "碳 高", "Carbon", "碳"]
             .into_iter()
             .map(String::from)
             .collect(),
@@ -406,6 +416,30 @@ impl DriveOutputMode {
     }
 }
 
+/// Controls how upstream DAG dependency outputs are propagated to downstream subtasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamMode {
+    /// Inline a bounded text excerpt of upstream responses into the downstream prompt.
+    #[default]
+    Summary,
+    /// Attach each upstream dependency's saved artifact file as a File attachment.
+    AttachArtifact,
+    /// Inject upstream Google Drive links (or concise local artifact references).
+    DriveLink,
+}
+
+impl UpstreamMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "summary" | "inline" | "text" => Some(Self::Summary),
+            "attach_artifact" | "artifact" | "attach" => Some(Self::AttachArtifact),
+            "drive_link" | "drive" | "link" => Some(Self::DriveLink),
+            _ => None,
+        }
+    }
+}
+
 /// Full lifecycle state of a parallel Gemini Web conversation slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -425,6 +459,7 @@ pub enum ConversationState {
     ChallengeRequired,
     RateLimited,
     Crashed,
+    Cancelled,
     Failed,
 }
 
@@ -438,6 +473,8 @@ impl ConversationState {
                 | Self::LoginRequired
                 | Self::ChallengeRequired
                 | Self::RateLimited
+                | Self::Crashed
+                | Self::Cancelled
                 | Self::Failed
         )
     }
@@ -529,6 +566,12 @@ pub struct SubtaskSpec {
     pub expected_output_format: Option<String>,
     #[serde(default)]
     pub attachments: Vec<AttachmentSpec>,
+    /// Optional local directories automatically packed into Markdown context attachments via `pack_dir_to_markdown`.
+    #[serde(default)]
+    pub attach_dirs: Vec<PathBuf>,
+    /// If true, fail the subtask before submitting if any requested attachment fails to attach.
+    #[serde(default)]
+    pub strict_attachments: bool,
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
@@ -537,6 +580,9 @@ pub struct SubtaskSpec {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub inject_upstream_outputs: bool,
+    /// How upstream dependency outputs are passed when `inject_upstream_outputs` is true (or `upstream_mode` is set).
+    #[serde(default)]
+    pub upstream_mode: UpstreamMode,
     #[serde(default)]
     pub wait: bool,
     #[serde(default)]
@@ -621,6 +667,10 @@ pub struct ConversationRecord {
     pub expected_output_format: Option<String>,
     pub depends_on: Vec<String>,
     pub inject_upstream_outputs: bool,
+    #[serde(default)]
+    pub upstream_mode: UpstreamMode,
+    #[serde(default)]
+    pub strict_attachments: bool,
     pub priority: i32,
     pub timeout_secs: u64,
 
@@ -681,6 +731,8 @@ pub struct PendingFollowup {
     pub skills: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<AttachmentSpec>,
+    #[serde(default)]
+    pub strict_attachments: bool,
 }
 
 /// Structured event entry displayed in the vector Console GUI log drawer.
@@ -749,12 +801,16 @@ pub struct ConversationSummary {
     pub delete_error: Option<String>,
     pub turn_count: usize,
     pub response_chars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_preview: Option<String>,
     pub artifact_path: Option<PathBuf>,
     pub artifact_sha256: Option<String>,
     pub artifact_bytes: usize,
     pub drive_artifact: Option<DriveArtifactRef>,
     #[serde(default)]
     pub detected_drive_urls: Vec<String>,
+    #[serde(default)]
+    pub attachment_results: Vec<AttachmentResult>,
     pub mode_applied: Option<bool>,
     pub mode_note: Option<String>,
     #[serde(default)]
@@ -773,6 +829,16 @@ pub struct ConversationSummary {
 
 impl From<&ConversationRecord> for ConversationSummary {
     fn from(r: &ConversationRecord) -> Self {
+        let trimmed = r.latest_response.trim();
+        let response_preview = if trimmed.is_empty() {
+            None
+        } else {
+            let mut preview: String = trimmed.chars().take(240).collect();
+            if trimmed.chars().count() > 240 {
+                preview.push_str("...");
+            }
+            Some(preview)
+        };
         Self {
             conv_id: r.conv_id.clone(),
             subtask_id: r.subtask_id.clone(),
@@ -791,11 +857,13 @@ impl From<&ConversationRecord> for ConversationSummary {
             delete_error: r.delete_error.clone(),
             turn_count: r.turns.len(),
             response_chars: r.latest_response.chars().count(),
+            response_preview,
             artifact_path: r.artifact_path.clone(),
             artifact_sha256: r.artifact_sha256.clone(),
             artifact_bytes: r.artifact_bytes,
             drive_artifact: r.drive_artifact.clone(),
             detected_drive_urls: r.detected_drive_urls.clone(),
+            attachment_results: r.attachment_results.clone(),
             mode_applied: r.mode_applied,
             mode_note: r.mode_note.clone(),
             model_applied: r.model_applied,

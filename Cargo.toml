@@ -35,6 +35,8 @@ uuid = { version = "1.26.1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tao = "0.37.1"
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell"] }
 wry = { version = "0.57.0", features = ["devtools"] }
 
 [profile.release]

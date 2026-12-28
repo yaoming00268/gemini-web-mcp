@@ -587,14 +587,28 @@ impl DriveCollector {
         ]
     }
 
-    fn build_command(&self, args: &[&str]) -> Command {
-        let bin = self.resolve_gdrive_bin();
+    fn is_cmd_script(bin: &str) -> bool {
         let lower = bin.to_ascii_lowercase();
-        let mut cmd = if cfg!(target_os = "windows")
-            && (lower.ends_with(".cmd") || lower.ends_with(".bat"))
-        {
+        cfg!(target_os = "windows") && (lower.ends_with(".cmd") || lower.ends_with(".bat"))
+    }
+
+    fn validate_cmd_args(args: &[&str]) -> Result<()> {
+        for arg in args {
+            if arg.contains(['\r', '\n', '&', '|', '<', '>', '^', '%', '!']) {
+                anyhow::bail!(
+                    "refusing to pass shell metacharacters through Windows .cmd wrapper (install native gdrive.exe or configure gdrive_bin directly)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn build_command(&self, args: &[&str]) -> Result<Command> {
+        let bin = self.resolve_gdrive_bin();
+        let mut cmd = if Self::is_cmd_script(&bin) {
+            Self::validate_cmd_args(args)?;
             let mut c = Command::new("cmd.exe");
-            c.arg("/C").arg(&bin).args(args);
+            c.arg("/D").arg("/C").arg(&bin).args(args);
             c
         } else {
             let mut c = Command::new(&bin);
@@ -610,32 +624,136 @@ impl DriveCollector {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd
+        Ok(cmd)
     }
 
-    fn resolve_gdrive_bin(&self) -> String {
+    fn run_command_with_timeout(
+        &self,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> Result<std::process::Output> {
+        let mut cmd = self.build_command(args)?;
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn '{} {:?}'", self.cfg.gdrive_bin, args))?;
+
+        // Drain stdout & stderr concurrently on background threads to prevent 4KB Windows pipe deadlocks.
+        let stdout_handle = child.stdout.take().map(|mut s| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut s| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                buf
+            })
+        });
+
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        anyhow::bail!(
+                            "gdrive {:?} timed out after {}s",
+                            args,
+                            timeout.as_secs()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("gdrive wait error: {e}");
+                }
+            }
+        };
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    pub fn resolve_gdrive_bin(&self) -> String {
         let configured = self.cfg.gdrive_bin.trim();
         if Path::new(configured).is_file() {
             return configured.to_string();
         }
         #[cfg(target_os = "windows")]
         {
-            let candidates = if configured.eq_ignore_ascii_case("gdrive") {
-                vec!["gdrive.exe", "gdrive.cmd", "gdrive.bat"]
-            } else {
-                vec![configured]
-            };
-            if let Some(path_var) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path_var) {
-                    for name in &candidates {
-                        let full = dir.join(name);
-                        if full.is_file() {
-                            return full.to_string_lossy().into_owned();
+            if configured.eq_ignore_ascii_case("gdrive") {
+                // 1. Prefer native gdrive.exe on PATH (avoids cmd.exe metacharacter/env expansion).
+                if let Some(path_var) = std::env::var_os("PATH") {
+                    for dir in std::env::split_paths(&path_var) {
+                        let exe = dir.join("gdrive.exe");
+                        if exe.is_file() {
+                            return exe.to_string_lossy().into_owned();
                         }
                     }
                 }
-            }
-            if configured.eq_ignore_ascii_case("gdrive") {
+                // 2. Prefer native plugin binary under %USERPROFILE%\.gemini\antigravity\plugin_data\gdrive\bin\gdrive*.exe.
+                if let Some(home) = std::env::var_os("USERPROFILE") {
+                    let plugin_bin_dir = PathBuf::from(&home)
+                        .join(".gemini")
+                        .join("antigravity")
+                        .join("plugin_data")
+                        .join("gdrive")
+                        .join("bin");
+                    if let Ok(entries) = fs::read_dir(&plugin_bin_dir) {
+                        let mut exes: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| {
+                                            let l = n.to_ascii_lowercase();
+                                            l.starts_with("gdrive") && l.ends_with(".exe")
+                                        })
+                            })
+                            .collect();
+                        exes.sort();
+                        if let Some(latest) = exes.pop() {
+                            return latest.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+                // 3. Fallback to .cmd/.bat shims on PATH or ~/.gemini/antigravity/bin/gdrive.cmd.
+                if let Some(path_var) = std::env::var_os("PATH") {
+                    for dir in std::env::split_paths(&path_var) {
+                        for name in ["gdrive.cmd", "gdrive.bat"] {
+                            let full = dir.join(name);
+                            if full.is_file() {
+                                return full.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                }
                 if let Some(home) = std::env::var_os("USERPROFILE") {
                     let shim = PathBuf::from(home)
                         .join(".gemini")
@@ -644,6 +762,13 @@ impl DriveCollector {
                         .join("gdrive.cmd");
                     if shim.is_file() {
                         return shim.to_string_lossy().into_owned();
+                    }
+                }
+            } else if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let full = dir.join(configured);
+                    if full.is_file() {
+                        return full.to_string_lossy().into_owned();
                     }
                 }
             }
@@ -662,89 +787,47 @@ impl DriveCollector {
                 auth_note: Some("gdrive CLI not installed".to_string()),
             };
         }
-        let mut cmd = self.build_command(&["readonly", "ls", "--max", "1", "--json"]);
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                return DriveProbeStatus {
+        match self.run_command_with_timeout(
+            &["readonly", "ls", "--max", "1", "--json"],
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(o) if o.status.success() => DriveProbeStatus {
+                installed: true,
+                authenticated: true,
+                version,
+                auth_note: None,
+            },
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let out_s = String::from_utf8_lossy(&o.stdout);
+                let detail = if !err.trim().is_empty() {
+                    err.trim().to_string()
+                } else {
+                    out_s.trim().to_string()
+                };
+                let truncated: String = detail.chars().take(180).collect();
+                DriveProbeStatus {
                     installed: true,
                     authenticated: false,
                     version,
-                    auth_note: Some(format!("failed to spawn gdrive auth check: {e}")),
-                };
-            }
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_status)) => {
-                    let out = child.wait_with_output();
-                    return match out {
-                        Ok(o) if o.status.success() => DriveProbeStatus {
-                            installed: true,
-                            authenticated: true,
-                            version,
-                            auth_note: None,
-                        },
-                        Ok(o) => {
-                            let err = String::from_utf8_lossy(&o.stderr);
-                            let out_s = String::from_utf8_lossy(&o.stdout);
-                            let detail = if !err.trim().is_empty() {
-                                err.trim().to_string()
-                            } else {
-                                out_s.trim().to_string()
-                            };
-                            let truncated: String = detail.chars().take(180).collect();
-                            DriveProbeStatus {
-                                installed: true,
-                                authenticated: false,
-                                version,
-                                auth_note: Some(if truncated.is_empty() {
-                                    format!("gdrive exited with {:?}", o.status.code())
-                                } else {
-                                    truncated
-                                }),
-                            }
-                        }
-                        Err(e) => DriveProbeStatus {
-                            installed: true,
-                            authenticated: false,
-                            version,
-                            auth_note: Some(format!("failed reading gdrive auth check: {e}")),
-                        },
-                    };
-                }
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return DriveProbeStatus {
-                            installed: true,
-                            authenticated: false,
-                            version,
-                            auth_note: Some("gdrive auth check timed out (5s)".to_string()),
-                        };
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return DriveProbeStatus {
-                        installed: true,
-                        authenticated: false,
-                        version,
-                        auth_note: Some(format!("gdrive wait error: {e}")),
-                    };
+                    auth_note: Some(if truncated.is_empty() {
+                        format!("gdrive exited with {:?}", o.status.code())
+                    } else {
+                        truncated
+                    }),
                 }
             }
+            Err(e) => DriveProbeStatus {
+                installed: true,
+                authenticated: false,
+                version,
+                auth_note: Some(e.to_string()),
+            },
         }
     }
 
     pub fn probe_version(&self) -> (bool, Option<String>) {
-        let out = self.build_command(&["--version"]).output();
+        let out = self.run_command_with_timeout(&["--version"], std::time::Duration::from_secs(5));
         match out {
             Ok(o) if o.status.success() => {
                 let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -764,10 +847,7 @@ impl DriveCollector {
     }
 
     fn run_gdrive(&self, args: &[&str]) -> Result<String> {
-        let output = self
-            .build_command(args)
-            .output()
-            .with_context(|| format!("failed to spawn '{} {:?}'", self.cfg.gdrive_bin, args))?;
+        let output = self.run_command_with_timeout(args, std::time::Duration::from_secs(60))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);

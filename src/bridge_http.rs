@@ -19,18 +19,53 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
+
+const MAX_CONCURRENT_HTTP_CONNS: usize = 64;
+
+fn restrict_owner_only_acl(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if user.trim().is_empty() {
+            return;
+        }
+        let principal = match std::env::var("USERDOMAIN") {
+            Ok(dom) if !dom.trim().is_empty() => format!("{}\\{}", dom.trim(), user.trim()),
+            _ => user.trim().to_string(),
+        };
+        let _ = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(format!("{principal}:(R,W)"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
 
 pub fn write_daemon_info(data_dir: &Path, info: &DaemonInfo) -> Result<()> {
     fs::create_dir_all(data_dir)?;
     let path = AppConfig::daemon_info_path(data_dir);
     let tmp = data_dir.join(format!("daemon.{}.tmp", Uuid::new_v4().simple()));
     fs::write(&tmp, serde_json::to_string_pretty(info)?)?;
+    restrict_owner_only_acl(&tmp);
     fs::rename(&tmp, &path)?;
+    restrict_owner_only_acl(&path);
     Ok(())
 }
 
@@ -86,24 +121,49 @@ impl BridgeHttpServer {
         };
 
         let me = server.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
         thread::Builder::new()
             .name("gwm-bridge-http".into())
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
+                            let prev = active_conns.fetch_add(1, Ordering::SeqCst);
+                            if prev >= MAX_CONCURRENT_HTTP_CONNS {
+                                active_conns.fetch_sub(1, Ordering::SeqCst);
+                                let _ = stream.set_nonblocking(false);
+                                let _ = write_json_response(
+                                    &mut stream,
+                                    503,
+                                    &json!({ "ok": false, "error": "bridge HTTP connection limit reached; retry shortly" }),
+                                );
+                                continue;
+                            }
                             let handler = me.clone();
-                            thread::spawn(move || {
-                                // Windows inherits FIONBIO from the non-blocking listener;
-                                // force blocking mode so read_exact/write_all and timeouts work reliably.
-                                if stream.set_nonblocking(false).is_err() {
-                                    return;
-                                }
-                                let _ = stream.set_nodelay(true);
-                                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                                let _ = handler.handle_connection(stream);
-                            });
+                            let counter = active_conns.clone();
+                            let spawned = thread::Builder::new()
+                                .name("gwm-http-conn".into())
+                                .spawn(move || {
+                                    struct ConnGuard(Arc<AtomicUsize>);
+                                    impl Drop for ConnGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::SeqCst);
+                                        }
+                                    }
+                                    let _guard = ConnGuard(counter);
+                                    // Windows inherits FIONBIO from the non-blocking listener;
+                                    // force blocking mode so read_exact/write_all and timeouts work reliably.
+                                    if stream.set_nonblocking(false).is_err() {
+                                        return;
+                                    }
+                                    let _ = stream.set_nodelay(true);
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                                    let _ = handler.handle_connection(stream);
+                                });
+                            if spawned.is_err() {
+                                active_conns.fetch_sub(1, Ordering::SeqCst);
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(25));
@@ -481,10 +541,12 @@ impl BridgeHttpServer {
                         .wait_timeout_secs
                         .unwrap_or(cfg.default_wait_timeout_secs);
                     let capped = requested.clamp(1, wait_cap);
-                    let warnings: Vec<String> =
-                        detect_missing_attachments_warning(&spec.prompt, !spec.attachments.is_empty())
-                            .into_iter()
-                            .collect();
+                    let warnings: Vec<String> = detect_missing_attachments_warning(
+                        &spec.prompt,
+                        !spec.attachments.is_empty() || !spec.attach_dirs.is_empty(),
+                    )
+                    .into_iter()
+                    .collect();
                     let rec = self.scheduler.enqueue_subtask(spec)?;
                     self.scheduler.tick();
                     let wait_start = std::time::Instant::now();
@@ -527,9 +589,10 @@ impl BridgeHttpServer {
                 parsed.and_then(|specs| {
                     let mut warnings = Vec::new();
                     for s in &specs {
-                        if let Some(w) =
-                            detect_missing_attachments_warning(&s.prompt, !s.attachments.is_empty())
-                        {
+                        if let Some(w) = detect_missing_attachments_warning(
+                            &s.prompt,
+                            !s.attachments.is_empty() || !s.attach_dirs.is_empty(),
+                        ) {
                             let label = s.subtask_id.as_deref().unwrap_or("subtask");
                             warnings.push(format!("[{label}] {w}"));
                         }
@@ -627,7 +690,7 @@ impl BridgeHttpServer {
             }
             ("GET", p) if p.starts_with("/api/conversations/") => {
                 let cid = urlencoding_decode(&p["/api/conversations/".len()..]);
-                match store.get_conversation(&cid) {
+                match store.get_conversation_hydrated(&cid) {
                     Some(rec) => Ok(json!({ "ok": true, "data": rec })),
                     None => return (404, json!({ "ok": false, "error": format!("conversation not found: {cid}") })),
                 }
@@ -716,6 +779,12 @@ impl BridgeHttpServer {
                     Some(v) => serde_json::from_value(v.clone())
                         .context("invalid attachments array")?,
                 };
+                let attach_dirs: Vec<std::path::PathBuf> = match body.get("attach_dirs") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone())
+                        .context("invalid attach_dirs array")?,
+                };
+                let strict_attachments = parse_optional_bool(body, "strict_attachments")?.unwrap_or(false);
                 // Suppress missing-attachment warning when continuing a conversation that already has
                 // attachments or prior turn context.
                 let conv_has_context = store.get_conversation(cid).is_some_and(|c| {
@@ -723,11 +792,11 @@ impl BridgeHttpServer {
                 });
                 let warnings: Vec<String> = detect_missing_attachments_warning(
                     prompt,
-                    !attachments.is_empty() || conv_has_context,
+                    !attachments.is_empty() || !attach_dirs.is_empty() || conv_has_context,
                 )
                 .into_iter()
                 .collect();
-                let rec = self.scheduler.enqueue_followup(
+                let rec = self.scheduler.enqueue_followup_ext(
                     cid,
                     prompt.to_string(),
                     hmode,
@@ -737,6 +806,8 @@ impl BridgeHttpServer {
                     model,
                     skills,
                     attachments,
+                    attach_dirs,
+                    strict_attachments,
                 )?;
                 let wait_start = std::time::Instant::now();
                 let out = if wait {
@@ -1086,6 +1157,172 @@ impl BridgeHttpServer {
                     resp
                 })
             }
+            ("POST", "/api/cancel") => (|| -> Result<Value> {
+                let include_details = parse_optional_bool(body, "include_details")?.unwrap_or(false);
+                let cid = body
+                    .get("conv_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("conv_id is required"))?;
+                self.scheduler
+                    .cancel_conversation(cid)
+                    .map(|r| json!({ "ok": true, "data": record_or_summary(&r, include_details) }))
+            })(),
+            ("POST", "/api/retry") => (|| -> Result<Value> {
+                let include_details = parse_optional_bool(body, "include_details")?.unwrap_or(false);
+                let cid = body
+                    .get("conv_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("conv_id is required"))?;
+                let reset_remote = parse_optional_bool(body, "reset_remote")?.unwrap_or(false);
+                let prompt_override = body
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let wait = parse_optional_bool(body, "wait")?.unwrap_or(false);
+                let cfg = store.config();
+                let wait_cap = cfg
+                    .max_sync_wait_secs
+                    .clamp(30, crate::config::HARD_MAX_SYNC_WAIT_SECS);
+                let requested = body
+                    .get("wait_timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(cfg.default_wait_timeout_secs);
+                let capped = requested.clamp(1, wait_cap);
+                let rec = self
+                    .scheduler
+                    .retry_conversation(cid, reset_remote, prompt_override)?;
+                let wait_start = std::time::Instant::now();
+                let out = if wait {
+                    self.scheduler.wait_for_conversation(&rec.conv_id, capped)?
+                } else {
+                    rec
+                };
+                let elapsed = wait_start.elapsed().as_secs_f64();
+                let data = record_or_summary(&out, include_details);
+                let mut resp = json!({ "ok": true, "data": data });
+                if wait {
+                    attach_wait_meta(&mut resp, &[&out], requested, capped, elapsed);
+                }
+                Ok(resp)
+            })(),
+            ("POST", "/api/screenshot") => (|| -> Result<Value> {
+                let cfg = store.config();
+                let cid = body
+                    .get("conv_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| store.active_conv_id())
+                    .unwrap_or_else(|| "__login__".to_string());
+                let save_to_disk = parse_optional_bool(body, "save_to_disk")?.unwrap_or(true);
+                let (url, close_after, remote_id, expected_responses) = if cid == "__login__" {
+                    (cfg.gemini_base_url.clone(), false, None, 0usize)
+                } else {
+                    let rec = store
+                        .get_conversation(&cid)
+                        .ok_or_else(|| anyhow::anyhow!("conversation not found: {cid}"))?;
+                    // Do not leak a reopened tab for non-live, non-kept conversations
+                    // (e.g. Deleted, Cancelled, Failed, Crashed, Collected).
+                    let transient = rec.deleted_remote
+                        || (!rec.state.occupies_live_slot()
+                            && rec.state != ConversationState::KeptActive);
+                    let expected = if rec.deleted_remote { 0 } else { rec.turns.len() };
+                    (rec.gemini_url, transient, rec.remote_chat_id, expected)
+                };
+                let newly_opened = self.scheduler.driver().ensure_tab(&cid, &url)?;
+                let real_delays = self.scheduler.driver().real_delays();
+                if newly_opened {
+                    // Wait for freshly opened/reopened tabs (including cold KeptActive or __login__
+                    // tabs after daemon restart) to hydrate DOM/history before capturing preview.
+                    if real_delays {
+                        thread::sleep(Duration::from_millis(1200));
+                    }
+                    let probe_attempts = if real_delays { 10 } else { 2 };
+                    let mut refreshed = false;
+                    for attempt in 0..probe_attempts {
+                        if let Ok(p) = self.scheduler.driver().probe(
+                            &cid,
+                            &cfg.selectors,
+                            remote_id.as_deref(),
+                        ) {
+                            let wall = p.login_wall || p.challenge_wall || p.rate_limited;
+                            let hydrated = p.input_found
+                                && (expected_responses == 0 || p.response_count > 0);
+                            if wall || hydrated {
+                                break;
+                            }
+                            if real_delays && !refreshed && attempt == 4 && !p.input_found {
+                                let _ = self.scheduler.driver().navigate_tab(&cid, &url);
+                                refreshed = true;
+                                thread::sleep(Duration::from_millis(1200));
+                                continue;
+                            }
+                        }
+                        if attempt + 1 < probe_attempts && real_delays {
+                            thread::sleep(Duration::from_millis(700));
+                        }
+                    }
+                }
+                // Retry transient WebView2 CapturePreview readiness errors (e.g. 0x8007139F
+                // ERROR_INVALID_STATE on freshly created/reopened tabs whose compositor has not
+                // committed its first frame yet).
+                let max_attempts = 5;
+                let mut png = Err(anyhow::anyhow!("screenshot not attempted"));
+                for attempt in 0..max_attempts {
+                    match self.scheduler.driver().capture_screenshot(&cid) {
+                        Ok(bytes) => {
+                            png = Ok(bytes);
+                            break;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let transient_wv2 = msg.contains("0x8007139F")
+                                || msg.contains("CapturePreview")
+                                || msg.contains("empty PNG");
+                            if attempt + 1 < max_attempts && transient_wv2 {
+                                if real_delays {
+                                    thread::sleep(Duration::from_millis(600));
+                                }
+                                continue;
+                            }
+                            png = Err(e);
+                            break;
+                        }
+                    }
+                }
+                if close_after {
+                    let _ = self.scheduler.driver().close_tab(&cid);
+                }
+                let png = png?;
+                let saved_path = if save_to_disk {
+                    let safe_id: String = cid
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .collect();
+                    let dir = AppConfig::artifacts_dir(&cfg.data_dir);
+                    fs::create_dir_all(&dir)?;
+                    let p = dir.join(format!("screenshot_{}.png", if safe_id.is_empty() { "tab" } else { &safe_id }));
+                    fs::write(&p, &png)?;
+                    Some(p)
+                } else {
+                    None
+                };
+                let b64 = crate::drive::encode_base64(&png);
+                Ok(json!({
+                    "ok": true,
+                    "data": {
+                        "conv_id": cid,
+                        "url": url,
+                        "mime_type": "image/png",
+                        "bytes_len": png.len(),
+                        "path": saved_path,
+                        "base64": b64
+                    }
+                }))
+            })(),
             ("POST", "/api/window") => (|| -> Result<Value> {
                 let visible = body
                     .get("visible")
@@ -1293,6 +1530,15 @@ fn attach_wait_meta(
         .filter(|r| r.state == ConversationState::RateLimited)
         .map(|r| r.conv_id.clone())
         .collect();
+    let crashed_ids: Vec<String> = records
+        .iter()
+        .filter(|r| r.state == ConversationState::Crashed)
+        .map(|r| r.conv_id.clone())
+        .collect();
+    let cancelled = records
+        .iter()
+        .filter(|r| r.state == ConversationState::Cancelled)
+        .count();
     let failed = records
         .iter()
         .filter(|r| matches!(r.state, ConversationState::Failed | ConversationState::Crashed))
@@ -1317,6 +1563,13 @@ fn attach_wait_meta(
             fallback_reason: Some("rate_limited".to_string()),
             retryable: true,
             affected_conv_ids: rate_ids.clone(),
+        }
+    } else if !crashed_ids.is_empty() {
+        FallbackSignal {
+            fallback_recommended: true,
+            fallback_reason: Some("crashed".to_string()),
+            retryable: true,
+            affected_conv_ids: crashed_ids.clone(),
         }
     } else {
         FallbackSignal::default()
@@ -1346,10 +1599,17 @@ fn attach_wait_meta(
                 json!("Gemini Web is actively running with no error or wall. Coding/analysis Task runs commonly take 3–5 minutes; call gemini_wait_for_conversation with timeout_secs=240..300 (returns immediately upon completion) instead of short polling or rewriting locally."),
             );
         } else if next_action == "done" && !fallback.fallback_recommended {
-            obj.insert(
-                "harvest_advice".into(),
-                json!("Task complete. Read artifact_path / drive_artifact.local_path and integrate or patch locally rather than regenerating full code/text from scratch."),
-            );
+            if (failed > 0 || cancelled > 0) && deleted == 0 && kept_active == 0 {
+                obj.insert(
+                    "harvest_advice".into(),
+                    json!("Conversation ended without collected output (failed or cancelled). Inspect error/screenshot or call gemini_retry_conversation."),
+                );
+            } else {
+                obj.insert(
+                    "harvest_advice".into(),
+                    json!("Task complete. Read artifact_path / drive_artifact.local_path and integrate or patch locally rather than regenerating full code/text from scratch."),
+                );
+            }
         }
         obj.insert("fallback".into(), serde_json::to_value(fallback).unwrap_or(Value::Null));
         obj.insert(
@@ -1364,6 +1624,8 @@ fn attach_wait_meta(
                 "challenge_required": challenge_ids.len(),
                 "login_required": login_ids.len(),
                 "rate_limited": rate_ids.len(),
+                "crashed": crashed_ids.len(),
+                "cancelled": cancelled,
                 "failed": failed,
             }),
         );
@@ -1613,6 +1875,7 @@ impl BridgeClient {
 }
 
 /// Ensure background WebView2 daemon is running (headless/hidden by default — never pops open GUI).
+/// Uses a cross-process lockfile so concurrent MCP/CLI callers never spawn duplicate daemons.
 pub fn connect_or_autostart(cfg: &AppConfig, allow_autostart: bool) -> Result<BridgeClient> {
     if let Some(client) = BridgeClient::from_env_or_discovery(&cfg.data_dir) {
         if client.get("/api/health").is_ok() {
@@ -1624,16 +1887,59 @@ pub fn connect_or_autostart(cfg: &AppConfig, allow_autostart: bool) -> Result<Br
             "Gemini Web MCP daemon is not running. Start it silently with `gemini-web-mcp daemon` or open GUI with `gemini-web-mcp gui`."
         );
     }
-    let exe = std::env::current_exe().context("locate current binary")?;
-    spawn_detached_daemon(&exe, &cfg.data_dir)?;
+
+    fs::create_dir_all(&cfg.data_dir)?;
+    let lock_path = cfg.data_dir.join("daemon.start.lock");
+    let mut we_hold_lock = false;
 
     for _ in 0..60 {
-        thread::sleep(Duration::from_millis(250));
         if let Some(client) = BridgeClient::from_env_or_discovery(&cfg.data_dir) {
             if client.get("/api/health").is_ok() {
+                if we_hold_lock {
+                    let _ = fs::remove_file(&lock_path);
+                }
                 return Ok(client);
             }
         }
+        if !we_hold_lock {
+            // Reclaim stale lockfile left behind by a crashed starter (> 20s old).
+            if let Ok(meta) = fs::metadata(&lock_path) {
+                if let Ok(modified) = meta.modified() {
+                    if modified.elapsed().unwrap_or_default() > Duration::from_secs(20) {
+                        let _ = fs::remove_file(&lock_path);
+                    }
+                }
+            }
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    we_hold_lock = true;
+                    // Re-check health once more after acquiring lock in case previous starter just finished.
+                    if let Some(client) = BridgeClient::from_env_or_discovery(&cfg.data_dir) {
+                        if client.get("/api/health").is_ok() {
+                            let _ = fs::remove_file(&lock_path);
+                            return Ok(client);
+                        }
+                    }
+                    let exe = std::env::current_exe().context("locate current binary")?;
+                    if let Err(e) = spawn_detached_daemon(&exe, &cfg.data_dir) {
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(e);
+                    }
+                }
+                Err(_) => {
+                    // Another process is currently starting the daemon; wait for it.
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    if we_hold_lock {
+        let _ = fs::remove_file(&lock_path);
     }
     anyhow::bail!("timed out waiting for auto-started Gemini Web MCP daemon");
 }

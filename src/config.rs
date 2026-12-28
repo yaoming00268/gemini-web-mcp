@@ -445,12 +445,8 @@ impl AppConfig {
         if self.typing_profile.pre_submit_pause_ms.1 < self.typing_profile.pre_submit_pause_ms.0 {
             self.typing_profile.pre_submit_pause_ms.1 = self.typing_profile.pre_submit_pause_ms.0;
         }
-        if self.response_stable_ms < 800 {
-            self.response_stable_ms = 800;
-        }
-        if self.default_timeout_secs < 15 {
-            self.default_timeout_secs = 15;
-        }
+        self.response_stable_ms = self.response_stable_ms.clamp(800, 60_000);
+        self.default_timeout_secs = self.default_timeout_secs.clamp(15, 3600);
         self.default_wait_timeout_secs = self
             .default_wait_timeout_secs
             .clamp(15, HARD_MAX_SYNC_WAIT_SECS);
@@ -458,9 +454,7 @@ impl AppConfig {
         if self.default_wait_timeout_secs > self.max_sync_wait_secs {
             self.default_wait_timeout_secs = self.max_sync_wait_secs;
         }
-        if self.max_inline_response_chars < 256 {
-            self.max_inline_response_chars = 256;
-        }
+        self.max_inline_response_chars = self.max_inline_response_chars.clamp(256, 200_000);
         if self.default_task_mode.trim().is_empty() {
             self.default_task_mode = "task".to_string();
         }
@@ -580,8 +574,14 @@ impl AppConfig {
                 anyhow::bail!("default_model must be a string or null");
             }
         }
-        if let Some(v) = patch.get("max_inline_response_chars").and_then(|x| x.as_u64()) {
-            self.max_inline_response_chars = v as usize;
+        if let Some(v) = patch.get("max_inline_response_chars") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("max_inline_response_chars must be an integer >= 256"))?;
+            if n < 256 {
+                anyhow::bail!("max_inline_response_chars must be >= 256 (got {n})");
+            }
+            self.max_inline_response_chars = n as usize;
         }
         if let Some(v) = patch.get("launch_stagger_ms").and_then(|x| x.as_array()) {
             if v.len() == 2 {

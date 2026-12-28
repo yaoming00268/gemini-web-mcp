@@ -123,13 +123,14 @@ impl AppStore {
     }
 
     pub fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Relaxed)
+        self.revision.load(Ordering::Acquire)
     }
 
     fn bump_revision(&self) {
-        let next = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         let (lock, cvar) = &*self.rev_notify;
-        *lock.lock() = next;
+        let mut guard = lock.lock();
+        *guard += 1;
+        self.revision.store(*guard, Ordering::Release);
         cvar.notify_all();
     }
 
@@ -255,8 +256,15 @@ impl AppStore {
         let (path, payload) = {
             let g = self.inner.read();
             let path = AppConfig::state_path(&g.config.data_dir);
+            // Compact persisted copies to avoid triple redundancy (latest_response + turns[] + artifacts/)
+            // and verbose typing waveforms on already-terminal records.
+            let compacted: Vec<ConversationRecord> = g
+                .conversations
+                .iter()
+                .map(compact_for_persist)
+                .collect();
             let ps = PersistedStateRef {
-                conversations: &g.conversations,
+                conversations: &compacted,
                 next_event_id: g.next_event_id,
                 events: g.events.iter().collect(),
             };
@@ -276,7 +284,38 @@ impl AppStore {
             let mut g = self.inner.write();
             g.conversations.push(conv);
         }
-        self.persist()
+        let res = self.persist();
+        self.bump_revision();
+        res
+    }
+
+    /// Atomically validate conversation state, check live slot availability, and mutate
+    /// under a single write lock (eliminates TOCTOU races in follow-up / retry / cancel).
+    pub fn atomic_conversation_op<F, R>(&self, conv_id: &str, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut ConversationRecord, usize, &AppConfig) -> Result<R>,
+    {
+        let out = {
+            let mut g = self.inner.write();
+            let live_used = g
+                .conversations
+                .iter()
+                .filter(|c| c.state.occupies_live_slot())
+                .count();
+            let cfg = g.config.clone();
+            let conv = g
+                .conversations
+                .iter_mut()
+                .find(|c| c.conv_id == conv_id)
+                .ok_or_else(|| anyhow::anyhow!("conversation not found: {conv_id}"))?;
+            let res = f(conv, live_used, &cfg)?;
+            conv.updated_at = Utc::now();
+            res
+        };
+        let persist_res = self.persist();
+        self.bump_revision();
+        persist_res?;
+        Ok(out)
     }
 
     pub fn update_conversation<F, R>(&self, conv_id: &str, f: F) -> Result<Option<R>>
@@ -294,8 +333,11 @@ impl AppStore {
             }
         };
         if out.is_some() {
+            // Persist to disk BEFORE bumping revision so any waiter woken by bump_revision()
+            // observes durable state.json on disk immediately.
+            let persist_res = self.persist();
             self.bump_revision();
-            self.persist()?;
+            persist_res?;
         }
         Ok(out)
     }
@@ -307,6 +349,14 @@ impl AppStore {
             .iter()
             .find(|c| c.conv_id == conv_id)
             .cloned()
+    }
+
+    /// Return a conversation record, transparently re-hydrating `latest_response` from `artifact_path`
+    /// if the persisted `state.json` copy was compacted across a daemon restart.
+    pub fn get_conversation_hydrated(&self, conv_id: &str) -> Option<ConversationRecord> {
+        let mut rec = self.get_conversation(conv_id)?;
+        hydrate_from_artifact(&mut rec);
+        Some(rec)
     }
 
     pub fn list_conversations(
@@ -350,8 +400,9 @@ impl AppStore {
             g.conversations.len() != before
         };
         if removed {
+            let persist_res = self.persist();
             self.bump_revision();
-            self.persist()?;
+            persist_res?;
         }
         Ok(removed)
     }
@@ -471,33 +522,52 @@ impl AppStore {
         Ok(())
     }
 
+    fn resolve_dep<'a>(
+        conversations: &'a [ConversationRecord],
+        parent_task_id: &str,
+        dep: &str,
+    ) -> Option<&'a ConversationRecord> {
+        // Prefer exact conv_id match (newest first), then same-batch subtask_id match (newest first).
+        // Never allow subtask_id from a different parent_task_id batch to pollute this DAG.
+        conversations
+            .iter()
+            .rev()
+            .find(|c| c.conv_id == dep)
+            .or_else(|| {
+                conversations
+                    .iter()
+                    .rev()
+                    .find(|c| c.parent_task_id == parent_task_id && c.subtask_id == dep)
+            })
+    }
+
+    fn is_dep_done(state: ConversationState) -> bool {
+        matches!(
+            state,
+            ConversationState::Collected
+                | ConversationState::KeptActive
+                | ConversationState::Deleted
+        )
+    }
+
+    fn is_dep_failed(state: ConversationState) -> bool {
+        matches!(
+            state,
+            ConversationState::Failed
+                | ConversationState::Crashed
+                | ConversationState::Cancelled
+                | ConversationState::ChallengeRequired
+                | ConversationState::LoginRequired
+                | ConversationState::RateLimited
+        )
+    }
+
     /// Find queued/waiting-dep conversations ready to launch, sorted by priority desc then FIFO.
     pub fn next_launchable(&self, available_slots: usize) -> Vec<String> {
         if available_slots == 0 {
             return Vec::new();
         }
         let g = self.inner.read();
-        let done_ids: HashSet<String> = g
-            .conversations
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.state,
-                    ConversationState::Collected
-                        | ConversationState::KeptActive
-                        | ConversationState::Deleted
-                )
-            })
-            .flat_map(|c| [c.conv_id.clone(), c.subtask_id.clone()])
-            .collect();
-
-        let failed_ids: HashSet<String> = g
-            .conversations
-            .iter()
-            .filter(|c| matches!(c.state, ConversationState::Failed))
-            .flat_map(|c| [c.conv_id.clone(), c.subtask_id.clone()])
-            .collect();
-
         let mut candidates: Vec<&ConversationRecord> = g
             .conversations
             .iter()
@@ -505,8 +575,13 @@ impl AppStore {
                 matches!(c.state, ConversationState::Queued | ConversationState::WaitingDeps)
             })
             .filter(|c| {
-                c.depends_on.iter().all(|d| done_ids.contains(d))
-                    && !c.depends_on.iter().any(|d| failed_ids.contains(d))
+                c.depends_on.iter().all(|d| {
+                    Self::resolve_dep(&g.conversations, &c.parent_task_id, d)
+                        .is_some_and(|dep_rec| Self::is_dep_done(dep_rec.state))
+                }) && !c.depends_on.iter().any(|d| {
+                    Self::resolve_dep(&g.conversations, &c.parent_task_id, d)
+                        .is_some_and(|dep_rec| Self::is_dep_failed(dep_rec.state))
+                })
             })
             .collect();
 
@@ -523,46 +598,87 @@ impl AppStore {
             .collect()
     }
 
-    /// Mark queued tasks blocked on a permanently failed dependency as Failed.
+    /// Mark queued tasks blocked on a failed/crashed/cancelled/walled dependency as Failed.
+    /// Runs to fixed point so multi-hop DAG chains (A -> B -> C) propagate in a single pass.
     pub fn propagate_failed_deps(&self) -> Result<Vec<String>> {
         let affected = {
             let mut g = self.inner.write();
-            let failed_ids: HashSet<String> = g
-                .conversations
-                .iter()
-                .filter(|c| matches!(c.state, ConversationState::Failed))
-                .flat_map(|c| [c.conv_id.clone(), c.subtask_id.clone()])
-                .collect();
             let mut newly_failed = Vec::new();
-            for c in &mut g.conversations {
-                if matches!(c.state, ConversationState::Queued | ConversationState::WaitingDeps) {
-                    if let Some(bad) = c.depends_on.iter().find(|d| failed_ids.contains(*d)) {
-                        c.state = ConversationState::Failed;
-                        c.error = Some(format!("upstream dependency '{bad}' failed"));
-                        c.completed_at = Some(Utc::now());
-                        c.updated_at = Utc::now();
-                        newly_failed.push(c.conv_id.clone());
+            loop {
+                // Build scoped latest-state lookup maps (newest record wins).
+                let mut state_by_conv: HashMap<String, ConversationState> = HashMap::new();
+                let mut state_by_scoped_sub: HashMap<(String, String), ConversationState> =
+                    HashMap::new();
+                for c in &g.conversations {
+                    state_by_conv.insert(c.conv_id.clone(), c.state);
+                    state_by_scoped_sub
+                        .insert((c.parent_task_id.clone(), c.subtask_id.clone()), c.state);
+                }
+
+                let mut pass_failed = 0usize;
+                for c in &mut g.conversations {
+                    if matches!(c.state, ConversationState::Queued | ConversationState::WaitingDeps) {
+                        let bad_dep = c.depends_on.iter().find_map(|d| {
+                            let st = state_by_conv.get(d).copied().or_else(|| {
+                                state_by_scoped_sub
+                                    .get(&(c.parent_task_id.clone(), d.clone()))
+                                    .copied()
+                            });
+                            st.filter(|s| Self::is_dep_failed(*s)).map(|s| (d.clone(), s))
+                        });
+                        if let Some((bad, st)) = bad_dep {
+                            c.state = ConversationState::Failed;
+                            c.error = Some(format!(
+                                "upstream dependency '{bad}' did not complete ({st:?})"
+                            ));
+                            c.completed_at = Some(Utc::now());
+                            c.updated_at = Utc::now();
+                            newly_failed.push(c.conv_id.clone());
+                            pass_failed += 1;
+                        }
                     }
+                }
+                if pass_failed == 0 {
+                    break;
                 }
             }
             newly_failed
         };
         if !affected.is_empty() {
-            self.persist()?;
+            let persist_res = self.persist();
+            self.bump_revision();
+            persist_res?;
         }
         Ok(affected)
     }
 
+    /// Resolve upstream records scoped to `parent_task_id` (newest matching record wins).
+    pub fn upstream_records(
+        &self,
+        parent_task_id: &str,
+        dep_ids: &[String],
+    ) -> Vec<(String, ConversationRecord)> {
+        let g = self.inner.read();
+        let mut out = Vec::new();
+        for dep in dep_ids {
+            if let Some(c) = Self::resolve_dep(&g.conversations, parent_task_id, dep) {
+                out.push((dep.clone(), c.clone()));
+            }
+        }
+        out
+    }
+
     /// Gather upstream outputs for dependent subtasks requesting `inject_upstream_outputs`.
-    pub fn upstream_summary(&self, dep_ids: &[String], max_chars_each: usize) -> String {
+    pub fn upstream_summary(
+        &self,
+        parent_task_id: &str,
+        dep_ids: &[String],
+        max_chars_each: usize,
+    ) -> String {
         let g = self.inner.read();
         let mut sections = Vec::new();
         for dep in dep_ids {
-            if let Some(c) = g
-                .conversations
-                .iter()
-                .find(|x| x.subtask_id == *dep || x.conv_id == *dep)
-            {
+            if let Some(c) = Self::resolve_dep(&g.conversations, parent_task_id, dep) {
                 let snippet: String = c.latest_response.chars().take(max_chars_each).collect();
                 let drive_note = c
                     .drive_artifact
@@ -813,4 +929,98 @@ impl AppStore {
             config: g.config.clone(),
         }
     }
+}
+
+pub const COMPACT_ARTIFACT_MARKER: &str = "...[compacted in state.json; see artifact file]";
+const COMPACT_PROMPT_MARKER: &str = "...[prompt compacted in state.json]";
+
+fn truncate_with_marker(s: &str, max_chars: usize, marker: &str) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push_str(marker);
+    out
+}
+
+/// Strip YAML frontmatter written by `write_artifact_turn` (`---\n...\n---\n\n`) and return the body.
+fn read_artifact_body(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let body = if let Some(rest) = raw.strip_prefix("---\n") {
+        if let Some(end_idx) = rest.find("\n---\n") {
+            let after = &rest[end_idx + "\n---\n".len()..];
+            after.strip_prefix('\n').unwrap_or(after)
+        } else {
+            raw.as_str()
+        }
+    } else if let Some(rest) = raw.strip_prefix("---\r\n") {
+        if let Some(end_idx) = rest.find("\r\n---\r\n") {
+            let after = &rest[end_idx + "\r\n---\r\n".len()..];
+            after.strip_prefix("\r\n").unwrap_or(after)
+        } else {
+            raw.as_str()
+        }
+    } else {
+        raw.as_str()
+    };
+    Some(body.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Re-hydrate compacted `latest_response` (and compacted turn response bodies) from saved artifact files.
+pub fn hydrate_from_artifact(rec: &mut ConversationRecord) {
+    if rec.latest_response.ends_with(COMPACT_ARTIFACT_MARKER) {
+        if let Some(ref p) = rec.artifact_path {
+            if let Some(body) = read_artifact_body(p) {
+                rec.latest_response = body;
+            }
+        }
+    }
+    for t in &mut rec.turns {
+        if t.response_text.ends_with(COMPACT_ARTIFACT_MARKER) {
+            let path = t.artifact_path.as_ref().or(rec.artifact_path.as_ref());
+            if let Some(p) = path {
+                if let Some(body) = read_artifact_body(p) {
+                    t.response_text = body;
+                }
+            }
+        }
+    }
+}
+
+fn compact_for_persist(c: &ConversationRecord) -> ConversationRecord {
+    let mut copy = c.clone();
+    // Avoid duplicating full multi-KB response text across latest_response + turns[] + artifacts/.
+    let has_artifact = copy.artifact_path.is_some();
+    if has_artifact && copy.latest_response.chars().count() > 32_768 {
+        copy.latest_response =
+            truncate_with_marker(&copy.latest_response, 32_768, COMPACT_ARTIFACT_MARKER);
+    }
+    for t in &mut copy.turns {
+        if (t.artifact_path.is_some() || has_artifact) && t.response_text.chars().count() > 1500 {
+            t.response_text =
+                truncate_with_marker(&t.response_text, 1500, COMPACT_ARTIFACT_MARKER);
+        }
+        if copy.state.is_terminal() {
+            if t.sent_prompt.chars().count() > 4000 {
+                t.sent_prompt = truncate_with_marker(&t.sent_prompt, 4000, COMPACT_PROMPT_MARKER);
+            }
+            if t.raw_prompt.chars().count() > 4000 {
+                t.raw_prompt = truncate_with_marker(&t.raw_prompt, 4000, COMPACT_PROMPT_MARKER);
+            }
+        }
+    }
+    if copy.state.is_terminal() {
+        if copy.raw_prompt.chars().count() > 16_384 {
+            copy.raw_prompt = truncate_with_marker(&copy.raw_prompt, 16_384, COMPACT_PROMPT_MARKER);
+        }
+        if copy.sent_prompt.chars().count() > 16_384 {
+            copy.sent_prompt =
+                truncate_with_marker(&copy.sent_prompt, 16_384, COMPACT_PROMPT_MARKER);
+        }
+        if let Some(ref mut tel) = copy.typing_telemetry {
+            tel.delay_samples_ms.clear();
+            tel.pointer_path.clear();
+        }
+    }
+    copy
 }

@@ -36,6 +36,123 @@ use wry::{
     WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
+fn devtools_enabled() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var("GWM_DEVTOOLS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+#[cfg(target_os = "windows")]
+fn post_webview_json_message(wv: &WebView, json_payload: &str) -> Result<()> {
+    use windows::core::HSTRING;
+    let controller = wv.controller();
+    let core = unsafe { controller.CoreWebView2() }
+        .map_err(|e| anyhow::anyhow!("CoreWebView2 unavailable: {e}"))?;
+    let wide = HSTRING::from(json_payload);
+    unsafe { core.PostWebMessageAsJson(&wide) }
+        .map_err(|e| anyhow::anyhow!("PostWebMessageAsJson failed: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn post_webview_json_message(_wv: &WebView, _json_payload: &str) -> Result<()> {
+    anyhow::bail!("PostWebMessageAsJson is only supported on Windows WebView2")
+}
+
+#[cfg(target_os = "windows")]
+type CaptureDoneCallback = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(target_os = "windows")]
+fn capture_webview_png(
+    wv: &WebView,
+    mut on_done: Option<CaptureDoneCallback>,
+    reply: Sender<Result<Vec<u8>>>,
+) {
+    use std::io::SeekFrom;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use webview2_com::CapturePreviewCompletedHandler;
+    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    let controller = wv.controller();
+    let core = match unsafe { controller.CoreWebView2() } {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(cb) = on_done.take() {
+                cb();
+            }
+            let _ = reply.send(Err(anyhow::anyhow!("CoreWebView2 unavailable: {e}")));
+            return;
+        }
+    };
+    let stream_opt: Option<IStream> = unsafe { SHCreateMemStream(None) };
+    let Some(stream) = stream_opt else {
+        if let Some(cb) = on_done.take() {
+            cb();
+        }
+        let _ = reply.send(Err(anyhow::anyhow!("SHCreateMemStream returned null")));
+        return;
+    };
+    let stream_for_cb = stream.clone();
+    let on_done_shared: Arc<parking_lot::Mutex<Option<CaptureDoneCallback>>> =
+        Arc::new(parking_lot::Mutex::new(on_done));
+    let on_done_cb = on_done_shared.clone();
+    let reply_cb = reply.clone();
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+        if let Some(cb) = on_done_cb.lock().take() {
+            cb();
+        }
+        if let Err(e) = hr {
+            let _ = reply_cb.send(Err(anyhow::anyhow!("CapturePreview failed: {e}")));
+            return Ok(());
+        }
+        let res: Result<Vec<u8>> = (|| {
+            let mut pos = 0u64;
+            unsafe {
+                stream_for_cb.Seek(0, STREAM_SEEK_SET, Some(&mut pos))?;
+            }
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let mut read = 0u32;
+                let hr_read = unsafe {
+                    stream_for_cb.Read(
+                        chunk.as_mut_ptr() as *mut std::ffi::c_void,
+                        chunk.len() as u32,
+                        Some(&mut read),
+                    )
+                };
+                if read > 0 {
+                    buf.extend_from_slice(&chunk[..read as usize]);
+                }
+                if hr_read.is_err() || read == 0 {
+                    break;
+                }
+            }
+            let _ = SeekFrom::Start(0);
+            if buf.is_empty() {
+                anyhow::bail!("CapturePreview returned empty PNG stream");
+            }
+            Ok(buf)
+        })();
+        let _ = reply_cb.send(res);
+        Ok(())
+    }));
+    if let Err(e) = unsafe {
+        core.CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            &stream,
+            &handler,
+        )
+    } {
+        if let Some(cb) = on_done_shared.lock().take() {
+            cb();
+        }
+        let _ = reply.send(Err(anyhow::anyhow!("CapturePreview invocation failed: {e}")));
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[link(name = "user32")]
 extern "system" {
@@ -64,6 +181,7 @@ const HWND_BOTTOM: *mut std::ffi::c_void = std::ptr::without_provenance_mut(1);
 fn sync_tabs_layer(
     console_wv: &WebView,
     tabs: &HashMap<String, WebView>,
+    capturing_tabs: &HashMap<String, usize>,
     active_tab_id: Option<&str>,
     window_visible: bool,
     viewport_visible: bool,
@@ -76,7 +194,8 @@ fn sync_tabs_layer(
     for (id, wv) in tabs {
         let _ = wv.set_bounds(viewport_rect);
         let is_active = window_visible && viewport_visible && active_tab_id == Some(id.as_str());
-        let should_render = is_active || render_inactive_tabs;
+        let is_capturing = capturing_tabs.get(id).copied().unwrap_or(0) > 0;
+        let should_render = is_active || render_inactive_tabs || is_capturing;
         let _ = wv.set_visible(should_render);
         if should_render {
             visible_count += 1;
@@ -146,7 +265,7 @@ fn build_embedded_tab(
             "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling",
         )
         .with_url(url)
-        .with_devtools(true)
+        .with_devtools(devtools_enabled())
         .with_navigation_handler(|nav_url| is_allowed_embedded_url(&nav_url))
         .with_new_window_req_handler(move |new_url, _features| {
             // Keep target="_blank" and popup links inside the embedded browser instead of escaping.
@@ -283,7 +402,7 @@ enum GuiEvent {
     EnsureTab {
         conv_id: String,
         url: String,
-        reply: Sender<Result<()>>,
+        reply: Sender<Result<bool>>,
     },
     NavigateTab {
         conv_id: String,
@@ -301,6 +420,22 @@ enum GuiEvent {
         conv_id: String,
         script: String,
         reply: Sender<Result<String>>,
+    },
+    PostWebMessageJson {
+        conv_id: String,
+        json_payload: String,
+        reply: Sender<Result<()>>,
+    },
+    CaptureScreenshot {
+        conv_id: String,
+        reply: Sender<Result<Vec<u8>>>,
+    },
+    CaptureScreenshotReady {
+        conv_id: String,
+        reply: Sender<Result<Vec<u8>>>,
+    },
+    FinishScreenshotCapture {
+        conv_id: String,
     },
     EvalConsoleJs(String),
     ConsoleIpc(String),
@@ -633,6 +768,23 @@ impl WryDriverHandle {
         })
     }
     fn eval_json(&self, conv_id: &str, script: String) -> Result<Value> {
+        self.eval_json_timeout(conv_id, script, Duration::from_secs(15))
+    }
+
+    fn post_web_message_json(&self, conv_id: &str, json_payload: String) -> Result<()> {
+        let (tx, rx) = bounded(1);
+        self.proxy
+            .send_event(GuiEvent::PostWebMessageJson {
+                conv_id: conv_id.to_string(),
+                json_payload,
+                reply: tx,
+            })
+            .map_err(|_| anyhow::anyhow!("GUI event loop closed"))?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .context("timed out posting WebView2 web message")?
+    }
+
+    fn eval_json_timeout(&self, conv_id: &str, script: String, timeout: Duration) -> Result<Value> {
         let (tx, rx) = bounded(1);
         self.proxy
             .send_event(GuiEvent::EvalJs {
@@ -642,7 +794,7 @@ impl WryDriverHandle {
             })
             .map_err(|_| anyhow::anyhow!("GUI event loop closed"))?;
         let raw = rx
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(timeout)
             .context("timed out waiting for WebView2 script response")??;
         // WebView2 evaluate_script_with_callback returns a JSON-encoded string when JS returns a string.
         let val: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw.clone()));
@@ -659,7 +811,7 @@ impl BrowserDriver for WryDriverHandle {
         "webview2"
     }
 
-    fn ensure_tab(&self, conv_id: &str, url: &str) -> Result<()> {
+    fn ensure_tab(&self, conv_id: &str, url: &str) -> Result<bool> {
         let (tx, rx) = bounded(1);
         self.proxy
             .send_event(GuiEvent::EnsureTab {
@@ -712,21 +864,32 @@ impl BrowserDriver for WryDriverHandle {
         overrides: &SelectorOverrides,
         mode: &TaskMode,
     ) -> Result<ModeSwitchReport> {
-        let attempts = if *mode == TaskMode::Task { 10 } else { 1 };
+        let attempts = match mode {
+            TaskMode::Default => 1,
+            TaskMode::Task => 10,
+            _ => 4,
+        };
         let mut last_note = String::from("mode check completed");
         for attempt in 0..attempts {
             let v = self.eval_json(conv_id, bridge_js::js_switch_mode(overrides, mode))?;
             if v.get("menu_opened").and_then(|x| x.as_bool()).unwrap_or(false) {
                 thread::sleep(Duration::from_millis(380));
                 let v2 = self.eval_json(conv_id, bridge_js::js_pick_open_menu_mode(mode))?;
-                return Ok(ModeSwitchReport {
-                    applied: v2.get("applied").and_then(|x| x.as_bool()).unwrap_or(false),
-                    note: v2
-                        .get("note")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("menu picker completed")
-                        .to_string(),
-                });
+                let applied = v2.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
+                let note = v2
+                    .get("note")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("menu picker completed")
+                    .to_string();
+                if applied {
+                    return Ok(ModeSwitchReport { applied: true, note });
+                }
+                last_note = note;
+                if attempt + 1 < attempts {
+                    thread::sleep(Duration::from_millis(450));
+                    continue;
+                }
+                return Ok(ModeSwitchReport { applied: false, note: last_note });
             }
             let applied = v.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
             let note = v
@@ -815,28 +978,46 @@ impl BrowserDriver for WryDriverHandle {
         overrides: &SelectorOverrides,
         model: &str,
     ) -> Result<ModeSwitchReport> {
-        let v = self.eval_json(conv_id, bridge_js::js_open_model_picker(overrides, model))?;
-        if v.get("menu_opened").and_then(|x| x.as_bool()).unwrap_or(false) {
-            thread::sleep(Duration::from_millis(380));
-            let v2 = self.eval_json(conv_id, bridge_js::js_pick_model_option(model))?;
-            let applied = v2.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
-            let note = v2
-                .get("note")
-                .and_then(|x| x.as_str())
-                .unwrap_or("model picker completed")
-                .to_string();
-            if applied {
-                thread::sleep(Duration::from_millis(450));
+        let mut last_note = String::from("model check completed");
+        for attempt in 0..6 {
+            let v = self.eval_json(conv_id, bridge_js::js_open_model_picker(overrides, model))?;
+            if v.get("menu_opened").and_then(|x| x.as_bool()).unwrap_or(false) {
+                thread::sleep(Duration::from_millis(380));
+                let v2 = self.eval_json(conv_id, bridge_js::js_pick_model_option(model))?;
+                let applied = v2.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
+                let note = v2
+                    .get("note")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("model picker completed")
+                    .to_string();
+                if applied {
+                    thread::sleep(Duration::from_millis(450));
+                    return Ok(ModeSwitchReport { applied: true, note });
+                }
+                last_note = note;
+                if attempt + 1 < 6 {
+                    thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
+                return Ok(ModeSwitchReport { applied: false, note: last_note });
             }
-            return Ok(ModeSwitchReport { applied, note });
-        }
-        Ok(ModeSwitchReport {
-            applied: v.get("applied").and_then(|x| x.as_bool()).unwrap_or(false),
-            note: v
+            let applied = v.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
+            let note = v
                 .get("note")
                 .and_then(|x| x.as_str())
                 .unwrap_or("model check completed")
-                .to_string(),
+                .to_string();
+            if applied {
+                return Ok(ModeSwitchReport { applied, note });
+            }
+            last_note = note;
+            if attempt + 1 < 6 {
+                thread::sleep(Duration::from_millis(400));
+            }
+        }
+        Ok(ModeSwitchReport {
+            applied: false,
+            note: last_note,
         })
     }
 
@@ -995,9 +1176,10 @@ impl BrowserDriver for WryDriverHandle {
 
         let mut last_err = String::new();
         for tier in ["paste", "drop", "file_input"] {
-            let res = self.eval_json(
+            let res = self.eval_json_timeout(
                 conv_id,
                 bridge_js::js_attach_file(overrides, filename, mime_type, &b64, tier),
+                Duration::from_secs(45),
             )?;
             if !res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
                 last_err = res
@@ -1246,7 +1428,11 @@ impl BrowserDriver for WryDriverHandle {
                 .and_then(|s| s.to_str())
                 .unwrap_or("SKILL.md");
             let mime = crate::drive::infer_mime_type(fname);
-            let res = self.eval_json(tab_id, bridge_js::js_upload_skill_file(fname, mime, &b64))?;
+            let res = self.eval_json_timeout(
+                tab_id,
+                bridge_js::js_upload_skill_file(fname, mime, &b64),
+                Duration::from_secs(45),
+            )?;
             applied = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
             if applied {
                 fields_found.push("file_input".to_string());
@@ -1465,15 +1651,39 @@ impl BrowserDriver for WryDriverHandle {
         }
 
         thread::sleep(Duration::from_millis(900));
+        let has_secrets = req.client_id.is_some()
+            || req.client_secret.is_some()
+            || req.bearer_token.is_some();
+        let secret_nonce = if has_secrets {
+            // Expand "Advanced / 高级" first and let Angular mount hidden credential inputs
+            // before delivering secrets over WebView2 PostWebMessageAsJson (never in eval JS).
+            let _ = self.eval_json(tab_id, bridge_js::js_expand_web_mcp_advanced());
+            thread::sleep(Duration::from_millis(350));
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let reg = self.eval_json(tab_id, bridge_js::js_install_web_mcp_secret_receiver(&nonce))?;
+            if reg.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                let msg = json!({
+                    "__gwm_mcp_secret_nonce": nonce,
+                    "client_id": req.client_id,
+                    "client_secret": req.client_secret,
+                    "bearer_token": req.bearer_token,
+                });
+                self.post_web_message_json(tab_id, msg.to_string())?;
+                thread::sleep(Duration::from_millis(150));
+                Some(nonce)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let fill = self.eval_json(
             tab_id,
             bridge_js::js_fill_add_web_mcp_form(
                 &server_url,
                 req.name.as_deref(),
                 req.description.as_deref(),
-                req.client_id.as_deref(),
-                req.client_secret.as_deref(),
-                req.bearer_token.as_deref(),
+                secret_nonce.as_deref(),
             ),
         )?;
         let ok = fill.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -1628,6 +1838,18 @@ impl BrowserDriver for WryDriverHandle {
             }
         }
         Ok(last)
+    }
+
+    fn capture_screenshot(&self, conv_id: &str) -> Result<Vec<u8>> {
+        let (tx, rx) = bounded(1);
+        self.proxy
+            .send_event(GuiEvent::CaptureScreenshot {
+                conv_id: conv_id.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| anyhow::anyhow!("GUI event loop closed"))?;
+        rx.recv_timeout(Duration::from_secs(15))
+            .context("timed out capturing WebView2 screenshot")?
     }
 }
 
@@ -1849,7 +2071,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                 let _ = load_proxy.send_event(GuiEvent::PushSnapshot);
             }
         })
-        .with_devtools(true)
+        .with_devtools(devtools_enabled())
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(GuiEvent::ConsoleIpc(req.body().to_string()));
         })
@@ -1895,6 +2117,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
     }
 
     let mut tabs: HashMap<String, WebView> = HashMap::new();
+    let mut capturing_tabs: HashMap<String, usize> = HashMap::new();
     let mut viewport_rect = Rect {
         position: LogicalPosition::new(450, 88).into(),
         size: LogicalSize::new(960, 780).into(),
@@ -1947,6 +2170,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                     sync_tabs_layer(
                         &console_wv,
                         &tabs,
+                        &capturing_tabs,
                         active_tab_id.as_deref(),
                         false,
                         viewport_visible,
@@ -1966,7 +2190,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
             Event::UserEvent(ev) => match ev {
                 GuiEvent::EnsureTab { conv_id, url, reply } => {
                     if tabs.contains_key(&conv_id) {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(false));
                         return;
                     }
                     let render_inactive = store.config().render_inactive_tabs;
@@ -1992,6 +2216,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                             sync_tabs_layer(
                                 &console_wv,
                                 &tabs,
+                                &capturing_tabs,
                                 active_tab_id.as_deref(),
                                 window_visible.load(Ordering::Relaxed),
                                 viewport_visible,
@@ -1999,7 +2224,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                                 viewport_rect,
                                 &store,
                             );
-                            let _ = reply.send(Ok(()));
+                            let _ = reply.send(Ok(true));
                         }
                         Err(e) => {
                             let _ = reply.send(Err(anyhow::anyhow!("WebView2 create error: {e}")));
@@ -2021,12 +2246,14 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                 }
                 GuiEvent::CloseTab { conv_id, reply } => {
                     tabs.remove(&conv_id);
+                    capturing_tabs.remove(&conv_id);
                     if active_tab_id.as_deref() == Some(conv_id.as_str()) {
                         active_tab_id = None;
                     }
                     sync_tabs_layer(
                         &console_wv,
                         &tabs,
+                        &capturing_tabs,
                         active_tab_id.as_deref(),
                         window_visible.load(Ordering::Relaxed),
                         viewport_visible,
@@ -2052,6 +2279,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                     sync_tabs_layer(
                         &console_wv,
                         &tabs,
+                        &capturing_tabs,
                         active_tab_id.as_deref(),
                         true,
                         viewport_visible,
@@ -2068,6 +2296,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                     sync_tabs_layer(
                         &console_wv,
                         &tabs,
+                        &capturing_tabs,
                         active_tab_id.as_deref(),
                         vis,
                         viewport_visible,
@@ -2109,6 +2338,90 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                         let _ = reply.send(Err(anyhow::anyhow!("tab not found: {conv_id}")));
                     }
                 }
+                GuiEvent::PostWebMessageJson {
+                    conv_id,
+                    json_payload,
+                    reply,
+                } => {
+                    if let Some(wv) = tabs.get(&conv_id) {
+                        let _ = reply.send(post_webview_json_message(wv, &json_payload));
+                    } else {
+                        let _ = reply.send(Err(anyhow::anyhow!("tab not found: {conv_id}")));
+                    }
+                }
+                GuiEvent::CaptureScreenshot { conv_id, reply } => {
+                    let Some(wv) = tabs.get(&conv_id) else {
+                        let _ = reply.send(Err(anyhow::anyhow!("tab not found: {conv_id}")));
+                        return;
+                    };
+                    let already_rendering = (window_visible.load(Ordering::Relaxed)
+                        && viewport_visible
+                        && active_tab_id.as_deref() == Some(conv_id.as_str()))
+                        || store.config().render_inactive_tabs;
+                    if already_rendering {
+                        capture_webview_png(wv, None, reply);
+                    } else {
+                        // Un-suspend Chromium compositing inside the still-hidden parent window
+                        // and give WebView2 a brief paint window (~450ms) before CapturePreview
+                        // so hidden/cold tabs produce a real rendered frame instead of 0x8007139F
+                        // or a blank 4 KB solid-white surface.
+                        *capturing_tabs.entry(conv_id.clone()).or_insert(0) += 1;
+                        sync_tabs_layer(
+                            &console_wv,
+                            &tabs,
+                            &capturing_tabs,
+                            active_tab_id.as_deref(),
+                            window_visible.load(Ordering::Relaxed),
+                            viewport_visible,
+                            store.config().render_inactive_tabs,
+                            viewport_rect,
+                            &store,
+                        );
+                        let p = proxy.clone();
+                        let cid = conv_id.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(450));
+                            let _ = p.send_event(GuiEvent::CaptureScreenshotReady {
+                                conv_id: cid,
+                                reply,
+                            });
+                        });
+                    }
+                }
+                GuiEvent::CaptureScreenshotReady { conv_id, reply } => {
+                    let finish_proxy = proxy.clone();
+                    let cid_done = conv_id.clone();
+                    let finish_cb: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+                        let _ = finish_proxy
+                            .send_event(GuiEvent::FinishScreenshotCapture { conv_id: cid_done });
+                    });
+                    if let Some(wv) = tabs.get(&conv_id) {
+                        capture_webview_png(wv, Some(finish_cb), reply);
+                    } else {
+                        finish_cb();
+                        let _ = reply.send(Err(anyhow::anyhow!("tab not found: {conv_id}")));
+                    }
+                }
+                GuiEvent::FinishScreenshotCapture { conv_id } => {
+                    if let Some(cnt) = capturing_tabs.get_mut(&conv_id) {
+                        if *cnt <= 1 {
+                            capturing_tabs.remove(&conv_id);
+                        } else {
+                            *cnt -= 1;
+                        }
+                    }
+                    sync_tabs_layer(
+                        &console_wv,
+                        &tabs,
+                        &capturing_tabs,
+                        active_tab_id.as_deref(),
+                        window_visible.load(Ordering::Relaxed),
+                        viewport_visible,
+                        store.config().render_inactive_tabs,
+                        viewport_rect,
+                        &store,
+                    );
+                }
                 GuiEvent::EvalConsoleJs(script) => {
                     let _ = console_wv.evaluate_script(&script);
                 }
@@ -2135,6 +2448,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                             sync_tabs_layer(
                                 &console_wv,
                                 &tabs,
+                                &capturing_tabs,
                                 active_tab_id.as_deref(),
                                 false,
                                 viewport_visible,
@@ -2166,6 +2480,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                             sync_tabs_layer(
                                 &console_wv,
                                 &tabs,
+                                &capturing_tabs,
                                 active_tab_id.as_deref(),
                                 window_visible.load(Ordering::Relaxed),
                                 viewport_visible,
@@ -2252,6 +2567,7 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                             sync_tabs_layer(
                                 &console_wv,
                                 &tabs,
+                                &capturing_tabs,
                                 active_tab_id.as_deref(),
                                 window_visible.load(Ordering::Relaxed),
                                 viewport_visible,

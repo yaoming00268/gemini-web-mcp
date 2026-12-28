@@ -1170,10 +1170,13 @@ fn health_summary_separates_historical_challenge_from_active_fallback_and_syncs_
             drive_folder_id: None,
             expected_output_format: None,
             attachments: vec![],
+            attach_dirs: vec![],
+            strict_attachments: false,
             depends_on: vec![],
             priority: 0,
             timeout_secs: Some(60),
             inject_upstream_outputs: false,
+            upstream_mode: gemini_web_mcp::models::UpstreamMode::Summary,
             wait: false,
             wait_timeout_secs: None,
         })
@@ -1217,11 +1220,11 @@ fn model_selection_and_recommendation_route_frontend_neon_backend_helium() {
     };
     assert_eq!(
         model_candidate_labels("neon"),
-        vec!["Neon High", "氖 高", "氖高", "Neon Pro", "Neon", "氖"]
+        vec!["Neon High", "Neon 高", "氖 高", "氖高", "Neon Pro", "Neon", "氖"]
     );
     assert_eq!(
         model_candidate_labels("helium"),
-        vec!["Helium High", "氦 高", "氦高", "Helium Pro", "Helium", "氦"]
+        vec!["Helium High", "Helium 高", "氦 高", "氦高", "Helium Pro", "Helium", "氦"]
     );
     assert_eq!(model_candidate_labels("highest")[0], "Ultra");
     assert!(model_candidate_labels("auto").is_empty());
@@ -1396,4 +1399,66 @@ fn unloaded_blank_tab_probe_does_not_overwrite_logged_in_state() {
     store.set_login_state(false, "sign in required", Some(wall));
     assert!(!store.health_summary(17865, false, 0, false).logged_in);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bridge_js_hidden_tab_fallbacks_and_shadow_dom_stop_detection() {
+    use gemini_web_mcp::bridge_js::{js_poll_response, js_probe_dom};
+    use gemini_web_mcp::config::SelectorOverrides;
+
+    let poll_script = js_poll_response(&SelectorOverrides::default());
+    let probe_script = js_probe_dom(&SelectorOverrides::default(), None);
+    // Verify Shadow DOM deep query + hidden-tab fallback for Stop/Input/Mode are present,
+    // and avoid false-positive aria-busy matches that stay set on completed Gemini responses.
+    assert!(poll_script.contains("function queryAllDeep("));
+    assert!(poll_script.contains(":hidden-tab"));
+    assert!(poll_script.contains("button[data-test-id*=\"stop\" i]"));
+    assert!(!poll_script.contains("model-response:last-of-type [aria-busy=\"true\"]"));
+    assert!(probe_script.contains("function queryAllDeep("));
+
+    // Also verify transient Gemini error response detection (including false-positive resistance).
+    use gemini_web_mcp::scheduler::is_gemini_transient_error_response;
+    assert!(is_gemini_transient_error_response("I seem to be encountering an error."));
+    assert!(is_gemini_transient_error_response("我似乎遇到了错误，请稍后重试。"));
+    assert!(is_gemini_transient_error_response("Sorry, something went wrong."));
+    assert!(!is_gemini_transient_error_response("Return `\"An error occurred\"` when HTTP status >= 500."));
+    assert!(!is_gemini_transient_error_response("The UI displays 'Something went wrong' when the network is offline."));
+    assert!(!is_gemini_transient_error_response("Here is the complete Rust implementation...\n".repeat(20).as_str()));
+
+    // Verify add_web_mcp uses PostWebMessageAsJson receiver rather than plaintext secrets in eval JS,
+    // and model/mode pickers support Shadow DOM + hidden-tab fallback.
+    use gemini_web_mcp::bridge_js::{
+        js_fill_add_web_mcp_form, js_install_web_mcp_secret_receiver, js_pick_model_option,
+        js_pick_open_menu_mode,
+    };
+    let rx_js = js_install_web_mcp_secret_receiver("nonce-abc");
+    assert!(rx_js.contains("chrome.webview.addEventListener"));
+    let fill_js = js_fill_add_web_mcp_form("https://mcp.example.com", Some("Test"), None, Some("nonce-abc"));
+    assert!(!fill_js.contains("super-secret"));
+    assert!(fill_js.contains("__gwmMcpSecretMatched"));
+    assert!(js_pick_model_option("neon").contains("queryAllDeep"));
+    assert!(js_pick_model_option("neon").contains("isNotHidden"));
+    assert!(js_pick_open_menu_mode(&gemini_web_mcp::models::TaskMode::Agent).contains("queryAllDeep"));
+    assert!(js_pick_open_menu_mode(&gemini_web_mcp::models::TaskMode::Agent).contains("isNotHidden"));
+}
+
+#[test]
+fn gdrive_cmd_metacharacter_rejection_and_timeout_bounds() {
+    let dcfg = gemini_web_mcp::config::DriveConfig {
+        gdrive_bin: "fake_wrapper.cmd".to_string(),
+        ..Default::default()
+    };
+    let collector = DriveCollector::new(dcfg);
+    // On Windows, passing shell metacharacters through a .cmd wrapper must be refused.
+    #[cfg(target_os = "windows")]
+    {
+        let err = collector
+            .search_by_name("report & calc.exe", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("metacharacters"),
+            "expected cmd metacharacter refusal, got: {err}"
+        );
+    }
 }

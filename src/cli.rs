@@ -25,7 +25,9 @@ CLI SUBCOMMANDS:
   submit --prompt "..." [options]         Submit one subtask (--prompt-file, --title, --parent, --mode,
                                           --model, --skill NAME (repeatable, invokes @NAME),
                                           --keep-context, --no-auto-delete, --humanize, --typing,
-                                          --attach FILE, --image IMG, --drive-file ID|URL, --drive-link URL,
+                                          --attach FILE, --attach-dir DIR, --strict-attachments,
+                                          --upstream-mode summary|attach_artifact|drive_link,
+                                          --image IMG, --drive-file ID|URL, --drive-link URL,
                                           --drive off|auto|force, --drive-folder, --wait, --timeout)
   batch --file <spec.json> [--wait]       Dispatch parallel subtask DAG from JSON file
   list [--parent ID] [--state STATE] [--limit N] [--offset N] [--details]
@@ -34,7 +36,11 @@ CLI SUBCOMMANDS:
                                           Bundle repo tree + source files into one attachable Markdown file
   get <conv_id> [--full] [--offset N]     Show conversation details & collected output
   wait [--conv ID | --parent ID]          Wait for terminal completion (--timeout SECS, default 240, cap 300)
-  send <conv_id> --prompt "..." [--wait]  Send follow-up (--skill NAME, --model, --attach, ...)
+  send <conv_id> --prompt "..." [--wait]  Send follow-up (--skill NAME, --model, --attach, --attach-dir, --strict-attachments)
+  cancel <conv_id>                        Cancel a queued/running conversation and close its tab
+  retry <conv_id> [--reset] [--prompt P] [--wait] [--timeout SECS]
+                                          Re-queue a failed/crashed/cancelled conversation
+  screenshot [conv_id] [--out FILE]       Capture WebView2 PNG screenshot for visual troubleshooting
   collect <conv_id>                       Force harvest latest output to local artifact
   policy <conv_id> --keep true|false      Agent sets keep_context / auto_delete policy
   delete <conv_id> [--force] [--purge]    Delete remote Gemini chat (artifact backed up first)
@@ -168,6 +174,16 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             let atts = collect_attachment_flags(rest);
             if !atts.is_empty() {
                 body["attachments"] = json!(atts);
+            }
+            let dirs = collect_multi_flag(rest, "--attach-dir");
+            if !dirs.is_empty() {
+                body["attach_dirs"] = json!(dirs);
+            }
+            if has_flag(rest, "--strict-attachments") {
+                body["strict_attachments"] = json!(true);
+            }
+            if let Some(v) = flag_val(rest, "--upstream-mode") {
+                body["upstream_mode"] = json!(v);
             }
             let skills = collect_multi_flag(rest, "--skill");
             if !skills.is_empty() {
@@ -311,6 +327,60 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
                 body["wait_timeout_secs"] = json!(v);
             }
             dispatch_tool_call(cfg, allow_auto, "gemini_send_followup", &body)?
+        }
+        "cancel" => {
+            let cid = rest
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("conv_id is required"))?;
+            dispatch_tool_call(cfg, allow_auto, "gemini_cancel_conversation", &json!({ "conv_id": cid }))?
+        }
+        "retry" => {
+            let cid = rest
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("conv_id is required"))?;
+            let mut body = json!({
+                "conv_id": cid,
+                "reset_remote": has_flag(rest, "--reset-remote"),
+                "wait": has_flag(rest, "--wait")
+            });
+            if let Some(p) = flag_val(rest, "--prompt") {
+                body["prompt"] = json!(p);
+            }
+            if let Some(t) = flag_val_u64(rest, "--timeout")? {
+                body["wait_timeout_secs"] = json!(t);
+            }
+            dispatch_tool_call(cfg, allow_auto, "gemini_retry_conversation", &body)?
+        }
+        "screenshot" => {
+            let mut body = json!({ "save_to_disk": true });
+            if let Some(cid) = rest.first().filter(|s| !s.starts_with("--")) {
+                body["conv_id"] = json!(cid);
+            }
+            let mut resp = dispatch_tool_call(cfg, allow_auto, "gemini_screenshot", &body)?;
+            if let Some(out_file) = flag_val(rest, "--out") {
+                if let Some(b64) = resp
+                    .get("data")
+                    .and_then(|d| d.get("base64"))
+                    .and_then(|v| v.as_str())
+                {
+                    let bytes = crate::drive::decode_base64(b64)?;
+                    if let Some(parent) = Path::new(&out_file).parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(&out_file, bytes)?;
+                    if let Some(obj) = resp.get_mut("data").and_then(|d| d.as_object_mut()) {
+                        obj.insert("saved_out".into(), json!(out_file));
+                    }
+                }
+            }
+            if !has_flag(rest, "--include-base64") {
+                if let Some(obj) = resp.get_mut("data").and_then(|d| d.as_object_mut()) {
+                    obj.remove("base64");
+                }
+            }
+            resp
         }
         "collect" => {
             let cid = rest

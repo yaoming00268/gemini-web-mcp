@@ -33,10 +33,13 @@ fn spec(id: &str, prompt: &str, keep: bool, deps: Vec<&str>) -> SubtaskSpec {
         drive_folder_id: None,
         expected_output_format: None,
         attachments: Vec::new(),
+        attach_dirs: Vec::new(),
+        strict_attachments: false,
         depends_on: deps.into_iter().map(String::from).collect(),
         priority: 0,
         timeout_secs: Some(20),
         inject_upstream_outputs: true,
+        upstream_mode: gemini_web_mcp::models::UpstreamMode::Summary,
         wait: false,
         wait_timeout_secs: None,
     }
@@ -443,5 +446,413 @@ fn drive_link_from_dom_anchor_detected_and_skips_folder() {
     assert_eq!(done.turns[0].detected_drive_urls.len(), 2);
 
     sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cross_batch_dag_subtask_id_isolation_and_wall_propagation() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let store = AppStore::new(cfg, "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    mock.set_response_generator(|_cid, _turn, prompt| {
+        if prompt.contains("BATCH_B_PARENT") {
+            "BATCH_B_SECRET_OUTPUT".to_string()
+        } else {
+            format!("ECHO:{prompt}")
+        }
+    });
+    let sched = Scheduler::new(store.clone(), Arc::new(mock));
+
+    // Batch A: step1 failed previously.
+    let mut a1 = spec("step1", "BATCH_A_PARENT", false, vec![]);
+    a1.parent_task_id = Some("batch_A".into());
+    let rec_a1 = sched.enqueue_subtask(a1).unwrap();
+    store
+        .update_conversation(&rec_a1.conv_id, |c| {
+            c.state = ConversationState::Failed;
+            c.latest_response = "STALE_BATCH_A_OUTPUT".into();
+        })
+        .unwrap();
+
+    // Batch B: reuses subtask_id="step1" and "step2" depends_on=["step1"].
+    // Must NOT be polluted by Batch A's failed "step1"!
+    let mut b1 = spec("step1", "BATCH_B_PARENT", true, vec![]);
+    b1.parent_task_id = Some("batch_B".into());
+    let mut b2 = spec("step2", "use upstream", true, vec!["step1"]);
+    b2.parent_task_id = Some("batch_B".into());
+    sched.enqueue_batch(Some("batch_B".into()), vec![b1, b2]).unwrap();
+
+    // Batch C: step1 hits ChallengeRequired -> step2 must propagate to Failed.
+    let mut c1 = spec("step1", "BATCH_C_PARENT", false, vec![]);
+    c1.parent_task_id = Some("batch_C".into());
+    let rec_c1 = sched.enqueue_subtask(c1).unwrap();
+    store
+        .update_conversation(&rec_c1.conv_id, |c| {
+            c.state = ConversationState::ChallengeRequired;
+        })
+        .unwrap();
+    let mut c2 = spec("step2", "blocked on challenge", false, vec!["step1"]);
+    c2.parent_task_id = Some("batch_C".into());
+    let rec_c2 = sched.enqueue_subtask(c2).unwrap();
+
+    sched.start();
+    let batch_b = sched.wait_for_batch("batch_B", 10);
+    let done_b2 = batch_b.iter().find(|c| c.subtask_id == "step2").unwrap();
+    assert_eq!(done_b2.state, ConversationState::KeptActive);
+    assert!(
+        done_b2.sent_prompt.contains("BATCH_B_SECRET_OUTPUT"),
+        "Batch B step2 should receive Batch B step1 output, got: {}",
+        done_b2.sent_prompt
+    );
+    assert!(!done_b2.sent_prompt.contains("STALE_BATCH_A_OUTPUT"));
+
+    let done_c2 = sched.wait_for_conversation(&rec_c2.conv_id, 5).unwrap();
+    assert_eq!(done_c2.state, ConversationState::Failed);
+    assert!(done_c2
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("ChallengeRequired"));
+
+    sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cancel_retry_strict_attachments_attach_dirs_and_upstream_modes() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let src_dir = dir.join("sample_pkg");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("lib.rs"), "pub fn hello() -> i32 { 42 }\n").unwrap();
+
+    let store = AppStore::new(cfg, "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    let sched = Scheduler::new(store.clone(), Arc::new(mock.clone()));
+
+    // 1. strict_attachments=true fails before submit when file is missing.
+    let mut s_strict = spec("strict_fail", "analyze missing file", true, vec![]);
+    s_strict.strict_attachments = true;
+    s_strict.attachments.push(gemini_web_mcp::models::AttachmentSpec {
+        kind: gemini_web_mcp::models::AttachmentKind::File,
+        path: Some(dir.join("does_not_exist.rs")),
+        drive_url: None,
+        filename: None,
+        mime_type: None,
+    });
+    let rec_strict = sched.enqueue_subtask(s_strict).unwrap();
+
+    // 2. attach_dirs automatically packs directory into Markdown attachment.
+    let mut s_dir = spec("dir_pack", "review crate", true, vec![]);
+    s_dir.attach_dirs.push(src_dir.clone());
+    let rec_dir = sched.enqueue_subtask(s_dir).unwrap();
+
+    // 3. upstream_mode = AttachArtifact attaches upstream artifact file to child.
+    let mut s_child = spec("child_att", "consume upstream artifact", true, vec!["dir_pack"]);
+    s_child.upstream_mode = gemini_web_mcp::models::UpstreamMode::AttachArtifact;
+    let rec_child = sched.enqueue_subtask(s_child).unwrap();
+
+    // 4. Cancel a waiting subtask cleanly.
+    let s_cancel = spec("to_cancel", "wait on nonexistent", false, vec!["never_done"]);
+    let rec_cancel = sched.enqueue_subtask(s_cancel).unwrap();
+    let cancelled = sched.cancel_conversation(&rec_cancel.conv_id).unwrap();
+    assert_eq!(cancelled.state, ConversationState::Cancelled);
+    assert!(cancelled.state.is_terminal());
+
+    sched.start();
+
+    let strict_done = sched.wait_for_conversation(&rec_strict.conv_id, 5).unwrap();
+    assert_eq!(strict_done.state, ConversationState::Failed);
+    assert!(strict_done
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("strict_attachments"));
+    assert!(mock
+        .submitted_prompts()
+        .iter()
+        .all(|(cid, _)| cid != &rec_strict.conv_id));
+
+    let dir_done = sched.wait_for_conversation(&rec_dir.conv_id, 5).unwrap();
+    assert_eq!(dir_done.state, ConversationState::KeptActive);
+    assert_eq!(dir_done.attachment_results.len(), 1);
+    assert!(dir_done.attachment_results[0].ok);
+    assert!(dir_done.attachment_results[0].label.ends_with("_context.md"));
+
+    let child_done = sched.wait_for_conversation(&rec_child.conv_id, 5).unwrap();
+    assert_eq!(child_done.state, ConversationState::KeptActive);
+    assert_eq!(child_done.attachment_results.len(), 1);
+    assert!(child_done.attachment_results[0].label.contains("upstream_dir_pack"));
+
+    // 5. Retry a cancelled task with no deps by clearing its dep & retrying.
+    store
+        .update_conversation(&rec_cancel.conv_id, |c| {
+            c.depends_on.clear();
+        })
+        .unwrap();
+    let retried = sched
+        .retry_conversation(&rec_cancel.conv_id, true, Some("retried prompt".into()))
+        .unwrap();
+    assert!(matches!(
+        retried.state,
+        ConversationState::Queued | ConversationState::Launching
+    ));
+    let retried_done = sched.wait_for_conversation(&rec_cancel.conv_id, 5).unwrap();
+    assert_eq!(retried_done.state, ConversationState::Deleted);
+
+    sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn transient_gemini_error_response_is_not_harvested_as_success() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let store = AppStore::new(cfg, "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    mock.set_response_generator(|_cid, _turn, _prompt| {
+        "I seem to be encountering an error.".to_string()
+    });
+    let sched = Scheduler::new(store, Arc::new(mock.clone()));
+    sched.start();
+
+    let rec = sched
+        .enqueue_subtask(spec("err_case", "write code", false, vec![]))
+        .unwrap();
+    let done = sched.wait_for_conversation(&rec.conv_id, 5).unwrap();
+    assert_eq!(done.state, ConversationState::Failed);
+    assert!(!done.deleted_remote);
+    assert!(mock.deleted_remote_ids().is_empty());
+    assert!(done
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("error response"));
+
+    sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn retry_on_active_does_not_kill_worker_and_cancel_propagates_transitive_dag() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let store = AppStore::new(cfg, "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    // Hold active response briefly so retry_conversation hits it while active.
+    mock.set_response_generator(|_cid, _turn, _prompt| {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        "COMPLETED_UNDISTURBED".to_string()
+    });
+    let sched = Scheduler::new(store.clone(), Arc::new(mock.clone()));
+    sched.start();
+
+    let active = sched
+        .enqueue_subtask(spec("live_one", "long work", true, vec![]))
+        .unwrap();
+    // Wait until worker has actually entered a live slot.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if store
+            .get_conversation(&active.conv_id)
+            .is_some_and(|c| c.state.occupies_live_slot())
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    // Calling retry_conversation on an active task MUST fail AND MUST NOT kill its worker or tab!
+    let err = sched
+        .retry_conversation(&active.conv_id, true, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("currently active"), "unexpected err: {err}");
+
+    let done = sched.wait_for_conversation(&active.conv_id, 5).unwrap();
+    assert_eq!(done.state, ConversationState::KeptActive);
+    assert_eq!(done.latest_response, "COMPLETED_UNDISTURBED");
+
+    // Calling cancel_conversation on an already-terminal KeptActive record must NOT close its tab.
+    assert_eq!(mock.open_tab_count(), 1);
+    let still_kept = sched.cancel_conversation(&active.conv_id).unwrap();
+    assert_eq!(still_kept.state, ConversationState::KeptActive);
+    assert_eq!(
+        mock.open_tab_count(),
+        1,
+        "cancel on KeptActive must not close its open tab"
+    );
+
+    // 3-hop DAG A -> B -> C: cancelling A must propagate Failure to BOTH B and C immediately.
+    let a = sched
+        .enqueue_subtask(spec("chain_a", "root", false, vec!["never_exists"]))
+        .unwrap();
+    let b = sched
+        .enqueue_subtask(spec("chain_b", "mid", false, vec!["chain_a"]))
+        .unwrap();
+    let c = sched
+        .enqueue_subtask(spec("chain_c", "leaf", false, vec!["chain_b"]))
+        .unwrap();
+    let a_cancelled = sched.cancel_conversation(&a.conv_id).unwrap();
+    assert_eq!(a_cancelled.state, ConversationState::Cancelled);
+    assert_eq!(
+        store.get_conversation(&b.conv_id).unwrap().state,
+        ConversationState::Failed
+    );
+    assert_eq!(
+        store.get_conversation(&c.conv_id).unwrap().state,
+        ConversationState::Failed
+    );
+
+    sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn compacted_state_json_hydrates_full_artifact_after_restart() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let big_output = "RUST_LINE_PAYLOAD_1234567890\n".repeat(1600); // > 44 KB (> 32,768 chars)
+    let conv_id: String;
+    {
+        let store = AppStore::new(cfg.clone(), "mock").unwrap();
+        let mock = MockBrowserDriver::new();
+        let payload = big_output.clone();
+        mock.set_response_generator(move |_cid, _turn, _prompt| payload.clone());
+        let sched = Scheduler::new(store.clone(), Arc::new(mock));
+        sched.start();
+        let rec = sched
+            .enqueue_subtask(spec("big_out", "generate huge output", true, vec![]))
+            .unwrap();
+        conv_id = rec.conv_id.clone();
+        let done = sched.wait_for_conversation(&conv_id, 5).unwrap();
+        assert_eq!(done.state, ConversationState::KeptActive);
+        assert!(done.artifact_path.as_ref().is_some_and(|p| p.is_file()));
+        sched.stop();
+    }
+
+    // Reload fresh AppStore from compacted state.json on disk.
+    let reloaded = AppStore::new(cfg, "mock").unwrap();
+    let raw_reloaded = reloaded.get_conversation(&conv_id).unwrap();
+    assert!(
+        raw_reloaded
+            .latest_response
+            .ends_with(gemini_web_mcp::state::COMPACT_ARTIFACT_MARKER),
+        "expected compacted latest_response in state.json"
+    );
+    let hydrated = reloaded.get_conversation_hydrated(&conv_id).unwrap();
+    assert_eq!(hydrated.latest_response.trim(), big_output.trim());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reopened_followup_with_compacted_turn1_and_late_hydration_does_not_reharvest_turn1() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let big_turn1 = "TURN1_COMPACTED_PAYLOAD_LINE_1234567890\n".repeat(1600); // > 44 KB
+    let conv_id: String;
+    {
+        let store = AppStore::new(cfg.clone(), "mock").unwrap();
+        let mock = MockBrowserDriver::new();
+        let p1 = big_turn1.clone();
+        mock.set_response_generator(move |_cid, _turn, _prompt| p1.clone());
+        let sched = Scheduler::new(store, Arc::new(mock));
+        sched.start();
+        let rec = sched
+            .enqueue_subtask(spec("reopen_fu", "turn 1 prompt", true, vec![]))
+            .unwrap();
+        conv_id = rec.conv_id.clone();
+        let done = sched.wait_for_conversation(&conv_id, 5).unwrap();
+        assert_eq!(done.state, ConversationState::KeptActive);
+        sched.stop();
+    }
+
+    // Simulate full daemon restart: reload store from compacted state.json + brand new MockBrowserDriver
+    // whose reopened tab starts with probe.response_count == 0 and then hydrates Turn 1 late for 3 polls
+    // before Turn 2's fresh output arrives.
+    let reloaded_store = AppStore::new(cfg, "mock").unwrap();
+    let mock2 = MockBrowserDriver::new();
+    mock2.set_stale_poll_prefix(&conv_id, 3, 1, big_turn1.clone());
+    mock2.set_response_generator(|_cid, _turn, _prompt| "TURN2_FRESH_OUTPUT_AFTER_RESTART".into());
+    let sched2 = Scheduler::new(reloaded_store, Arc::new(mock2));
+    sched2.start();
+    sched2
+        .enqueue_followup(
+            &conv_id,
+            "turn 2 followup".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    let t2 = sched2.wait_for_conversation(&conv_id, 5).unwrap();
+    assert_eq!(t2.state, ConversationState::KeptActive);
+    assert_eq!(t2.turns.len(), 2);
+    assert_eq!(
+        t2.latest_response.trim(),
+        "TURN2_FRESH_OUTPUT_AFTER_RESTART",
+        "must not mis-harvest late-hydrated Turn 1 as Turn 2"
+    );
+    sched2.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn propagate_failed_deps_and_remove_local_persist_before_notify() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let store = AppStore::new(cfg.clone(), "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    let sched = Scheduler::new(store.clone(), Arc::new(mock));
+
+    let a = sched
+        .enqueue_subtask(spec("dep_a", "root", false, vec!["missing_ext"]))
+        .unwrap();
+    let b = sched
+        .enqueue_subtask(spec("dep_b", "child", false, vec!["dep_a"]))
+        .unwrap();
+
+    // Mark dep_a failed, then watch revision wake-up from propagate_failed_deps() and verify
+    // state.json on disk ALREADY contains dep_b=Failed at the instant the waiter wakes.
+    store
+        .update_conversation(&a.conv_id, |c| {
+            c.state = ConversationState::Failed;
+        })
+        .unwrap();
+    let rev_before = store.revision();
+    let store_w = store.clone();
+    let cfg_w = cfg.clone();
+    let b_id = b.conv_id.clone();
+    let waiter = std::thread::spawn(move || {
+        let rev_after = store_w.wait_revision_since(rev_before, std::time::Duration::from_secs(3));
+        assert!(rev_after > rev_before);
+        let disk = AppStore::new(cfg_w, "mock").unwrap();
+        disk.get_conversation(&b_id).unwrap().state
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let failed = store.propagate_failed_deps().unwrap();
+    assert_eq!(failed, vec![b.conv_id.clone()]);
+    assert_eq!(waiter.join().unwrap(), ConversationState::Failed);
+
+    // Same durable-before-notify check for remove_local_conversation().
+    let rev_before2 = store.revision();
+    let store_w2 = store.clone();
+    let cfg_w2 = cfg.clone();
+    let b_id2 = b.conv_id.clone();
+    let waiter2 = std::thread::spawn(move || {
+        let rev_after = store_w2.wait_revision_since(rev_before2, std::time::Duration::from_secs(3));
+        assert!(rev_after > rev_before2);
+        let disk = AppStore::new(cfg_w2, "mock").unwrap();
+        disk.get_conversation(&b_id2).is_none()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert!(store.remove_local_conversation(&b.conv_id).unwrap());
+    assert!(waiter2.join().unwrap(), "removed record must already be absent in persisted state.json");
+
     let _ = fs::remove_dir_all(dir);
 }

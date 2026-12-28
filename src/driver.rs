@@ -34,7 +34,9 @@ pub struct PollResponse {
 pub trait BrowserDriver: Send + Sync {
     fn kind(&self) -> &'static str;
 
-    fn ensure_tab(&self, conv_id: &str, url: &str) -> Result<()>;
+    /// Open a tab if not already open. Returns `Ok(true)` if a new tab was created,
+    /// or `Ok(false)` if an existing open tab was reused.
+    fn ensure_tab(&self, conv_id: &str, url: &str) -> Result<bool>;
 
     /// Navigate or reload an existing tab to `url` (used to recover from stalled SPA hydration).
     fn navigate_tab(&self, _conv_id: &str, _url: &str) -> Result<()> {
@@ -164,6 +166,11 @@ pub trait BrowserDriver: Send + Sync {
         anyhow::bail!("probing custom Gemini URLs is not supported by this driver")
     }
 
+    /// Capture a PNG screenshot of the specified embedded tab (or `__login__`).
+    fn capture_screenshot(&self, _conv_id: &str) -> Result<Vec<u8>> {
+        anyhow::bail!("screenshot capture is not supported by this driver")
+    }
+
     /// Show or hide the optional desktop console GUI window without stopping background workers.
     fn set_window_visible(&self, _visible: bool) -> Result<()> {
         Ok(())
@@ -209,6 +216,10 @@ struct MockState {
     pub skills: Vec<crate::models::GeminiWebSkill>,
     pub web_mcps: Vec<crate::models::GeminiWebMcpApp>,
     pub probe_warmup_failures: HashMap<String, usize>,
+    pub screenshot_transient_failures: HashMap<String, usize>,
+    pub screenshot_attempts: HashMap<String, usize>,
+    pub probe_calls: HashMap<String, usize>,
+    pub stale_poll_prefix: HashMap<String, (usize, usize, String)>,
     pub refresh_calls: Vec<(String, String)>,
     pub response_generator: Option<ResponseGenerator>,
     pub drive_links_generator: Option<DriveLinksGenerator>,
@@ -253,6 +264,46 @@ impl MockBrowserDriver {
 
     pub fn set_probe_warmup_failures(&self, conv_id: &str, count: usize) {
         self.inner.lock().probe_warmup_failures.insert(conv_id.to_string(), count);
+    }
+
+    pub fn set_screenshot_transient_failures(&self, conv_id: &str, count: usize) {
+        self.inner
+            .lock()
+            .screenshot_transient_failures
+            .insert(conv_id.to_string(), count);
+    }
+
+    pub fn screenshot_attempts(&self, conv_id: &str) -> usize {
+        self.inner
+            .lock()
+            .screenshot_attempts
+            .get(conv_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn probe_calls(&self, conv_id: &str) -> usize {
+        self.inner
+            .lock()
+            .probe_calls
+            .get(conv_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Simulate late history hydration on a reopened tab: the first `ticks` polls return
+    /// `(response_count, old_text, generating=false)` before the new turn's response appears.
+    pub fn set_stale_poll_prefix(
+        &self,
+        conv_id: &str,
+        ticks: usize,
+        response_count: usize,
+        old_text: impl Into<String>,
+    ) {
+        self.inner
+            .lock()
+            .stale_poll_prefix
+            .insert(conv_id.to_string(), (ticks, response_count, old_text.into()));
     }
 
     pub fn refresh_calls(&self) -> Vec<(String, String)> {
@@ -306,30 +357,31 @@ impl BrowserDriver for MockBrowserDriver {
         "mock"
     }
 
-    fn ensure_tab(&self, conv_id: &str, url: &str) -> Result<()> {
+    fn ensure_tab(&self, conv_id: &str, url: &str) -> Result<bool> {
         let mut g = self.inner.lock();
-        if !g.tabs.contains_key(conv_id) {
-            g.next_remote_seq += 1;
-            let rid = format!("mockchat{:04}", g.next_remote_seq);
-            let actual_url = if url.contains("/app/") {
-                url.to_string()
-            } else {
-                format!("https://gemini.google.com/app/{rid}")
-            };
-            g.tabs.insert(
-                conv_id.to_string(),
-                MockTab {
-                    url: actual_url,
-                    remote_id: rid,
-                    input_buf: String::new(),
-                    turn_count: 0,
-                    poll_ticks: 0,
-                    last_response: String::new(),
-                    last_drive_links: Vec::new(),
-                },
-            );
+        if g.tabs.contains_key(conv_id) {
+            return Ok(false);
         }
-        Ok(())
+        g.next_remote_seq += 1;
+        let rid = format!("mockchat{:04}", g.next_remote_seq);
+        let actual_url = if url.contains("/app/") {
+            url.to_string()
+        } else {
+            format!("https://gemini.google.com/app/{rid}")
+        };
+        g.tabs.insert(
+            conv_id.to_string(),
+            MockTab {
+                url: actual_url,
+                remote_id: rid,
+                input_buf: String::new(),
+                turn_count: 0,
+                poll_ticks: 0,
+                last_response: String::new(),
+                last_drive_links: Vec::new(),
+            },
+        );
+        Ok(true)
     }
 
     fn navigate_tab(&self, conv_id: &str, url: &str) -> Result<()> {
@@ -357,6 +409,7 @@ impl BrowserDriver for MockBrowserDriver {
         _target_remote_id: Option<&str>,
     ) -> Result<DomProbeResult> {
         let mut g = self.inner.lock();
+        *g.probe_calls.entry(conv_id.to_string()).or_insert(0) += 1;
         if g.crash_once.remove(conv_id).unwrap_or(false) {
             anyhow::bail!("simulated WebView renderer crash");
         }
@@ -523,10 +576,33 @@ impl BrowserDriver for MockBrowserDriver {
         let login_wall = g.login_wall;
         let challenge_wall = g.challenge_wall;
         let rate_limited = g.rate_limited;
+        let stale_override = if let Some((rem, stale_cnt, stale_txt)) = g.stale_poll_prefix.get_mut(conv_id) {
+            if *rem > 0 {
+                *rem -= 1;
+                Some((*stale_cnt, stale_txt.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let tab = g
             .tabs
             .get_mut(conv_id)
             .ok_or_else(|| anyhow::anyhow!("tab not found: {conv_id}"))?;
+        if let Some((stale_cnt, stale_txt)) = stale_override {
+            return Ok(PollResponse {
+                url: tab.url.clone(),
+                remote_id: Some(tab.remote_id.clone()),
+                generating: false,
+                response_count: stale_cnt,
+                text: stale_txt,
+                drive_links: Vec::new(),
+                login_wall,
+                challenge_wall,
+                rate_limited,
+            });
+        }
         tab.poll_ticks += 1;
         let generating = tab.poll_ticks < 2;
         let text = if generating {
@@ -701,7 +777,7 @@ impl BrowserDriver for MockBrowserDriver {
         let g = self.inner.lock();
         Ok(serde_json::json!({
             "ok": true,
-            "url": "https://gemini.google.com/customize/apps",
+            "url": "https://gemini.google.com/customize/connectors",
             "apps": g.web_mcps.clone(),
             "custom_add_available": true,
             "diagnostic_note": "mock web MCP list"
@@ -749,11 +825,31 @@ impl BrowserDriver for MockBrowserDriver {
             ok: true,
             applied: true,
             oauth_required: req.auth_type.as_deref() == Some("oauth"),
-            url: "https://gemini.google.com/customize/apps".to_string(),
+            url: "https://gemini.google.com/customize/connectors".to_string(),
             matched_fields,
             available_buttons: vec!["下一步".into()],
             diagnostic_note: "mock custom Web MCP added".to_string(),
         })
+    }
+
+    fn capture_screenshot(&self, conv_id: &str) -> Result<Vec<u8>> {
+        let mut g = self.inner.lock();
+        *g.screenshot_attempts.entry(conv_id.to_string()).or_insert(0) += 1;
+        if let Some(rem) = g.screenshot_transient_failures.get_mut(conv_id) {
+            if *rem > 0 {
+                *rem -= 1;
+                anyhow::bail!("CapturePreview invocation failed: 0x8007139F");
+            }
+        }
+        // Minimal valid 1x1 transparent PNG for deterministic integration tests.
+        const TINY_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        Ok(TINY_PNG.to_vec())
     }
 
     fn remove_web_mcp(&self, name: &str, _apps_url: Option<&str>) -> Result<serde_json::Value> {

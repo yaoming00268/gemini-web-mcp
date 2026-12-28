@@ -79,10 +79,11 @@ fn http_bridge_enforces_token_and_handles_full_cjk_mcp_lifecycle() {
     assert_eq!(init["result"]["serverInfo"]["name"], "gemini-web-mcp");
     assert!(rpc(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
 
-    // tools/list returns all 23 tools (17 original + 6 skills/web-mcp tools)
+    // tools/list returns all 27 tools (23 prior + cancel, retry, screenshot, window) with annotations
     let tools = rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
     let tool_arr = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tool_arr.len(), 23);
+    assert_eq!(tool_arr.len(), 27);
+    assert!(tool_arr.iter().all(|t| t.get("annotations").is_some()));
 
     // Submit large CJK subtask with keep_context=true and wait=true
     let submit = rpc(json!({
@@ -848,6 +849,470 @@ fn wait_reports_actual_elapsed_and_list_paginates_default_20() {
     // Compact JSON state.json should contain zero pretty-print indentation newlines.
     let state_raw = fs::read_to_string(AppConfig::state_path(&cfg.data_dir)).unwrap();
     assert!(!state_raw.contains("\n  \""), "state.json should be compact JSON");
+
+    srv.stop();
+    sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_screenshot_cancel_retry_crashed_terminal_and_prompt_truncation() {
+    let dir = std::env::temp_dir().join(format!("gwm_mcp_ext_{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    cfg.bridge_port = 0;
+    cfg.auto_start_gui = false;
+    cfg.save().unwrap();
+
+    let store = AppStore::new(cfg.clone(), "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    mock.set_response_generator(|_cid, _turn, _prompt| {
+        "Short clean answer for preview verification.".to_string()
+    });
+    let sched = Scheduler::new(store.clone(), Arc::new(mock));
+    sched.start();
+
+    let token = generate_token();
+    let srv = BridgeHttpServer::start(sched.clone(), "127.0.0.1", 0, token.clone()).unwrap();
+    let info = gemini_web_mcp::bridge_http::make_daemon_info(&cfg, srv.port(), token.clone(), "mock");
+    gemini_web_mcp::bridge_http::write_daemon_info(&cfg.data_dir, &info).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_gemini-web-mcp");
+    let mut child = Command::new(exe)
+        .arg("mcp")
+        .arg("--data-dir")
+        .arg(&dir)
+        .arg("--no-autostart")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    };
+
+    // 1. Protocol version matches 2025-06-18 (structuredContent + annotations).
+    let init = rpc(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
+    // 2. gemini_screenshot returns MCP native image content block without duplicating base64 in structuredContent.
+    let shot = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_screenshot",
+            "arguments": { "conv_id": "__login__", "save_to_disk": true }
+        }
+    }));
+    assert_eq!(shot["result"]["isError"], false);
+    let content_arr = shot["result"]["content"].as_array().unwrap();
+    assert_eq!(content_arr.len(), 2);
+    assert_eq!(content_arr[1]["type"], "image");
+    assert_eq!(content_arr[1]["mimeType"], "image/png");
+    assert!(!content_arr[1]["data"].as_str().unwrap().is_empty());
+    assert!(shot["result"]["structuredContent"]["data"].get("base64").is_none());
+
+    // 3. Submit huge prompt (> 3000 chars) and verify ConversationSummary has response_preview + attachment_results,
+    //    and gemini_get_conversation truncates raw_prompt/sent_prompt when include_full_output=false.
+    let big_prompt = "请分析以下长上下文。".repeat(400);
+    let sub = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_submit_subtask",
+            "arguments": {
+                "title": "大提示词测试",
+                "prompt": big_prompt,
+                "keep_context": true,
+                "wait": true
+            }
+        }
+    }));
+    let sdata = &sub["result"]["structuredContent"]["data"];
+    let cid = sdata["conv_id"].as_str().unwrap().to_string();
+    assert!(sdata["response_preview"].as_str().unwrap().contains("Short clean answer"));
+    assert!(sdata["attachment_results"].is_array());
+
+    let got = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_get_conversation",
+            "arguments": { "conv_id": cid }
+        }
+    }));
+    assert_eq!(got["result"]["structuredContent"]["data"]["prompt_truncated"], true);
+    assert!(
+        got["result"]["structuredContent"]["data"]["raw_prompt"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            < 2100
+    );
+
+    // 4. Crashed state is terminal and wait returns immediately with fallback_reason="crashed" (no infinite poll_wait).
+    store
+        .update_conversation(&cid, |c| {
+            c.state = gemini_web_mcp::models::ConversationState::Crashed;
+            c.error = Some("interrupted by daemon restart".into());
+        })
+        .unwrap();
+    let waited = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_wait_for_conversation",
+            "arguments": { "conv_id": cid, "timeout_secs": 30 }
+        }
+    }));
+    let wsc = &waited["result"]["structuredContent"];
+    assert_eq!(wsc["completed"], true);
+    assert_eq!(wsc["next_action"], "fallback_local");
+    assert_eq!(wsc["fallback"]["fallback_recommended"], true);
+    assert_eq!(wsc["fallback"]["fallback_reason"], "crashed");
+
+    // 5. gemini_retry_conversation recovers crashed task; gemini_window works cleanly.
+    let retried = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_retry_conversation",
+            "arguments": { "conv_id": cid, "wait": true }
+        }
+    }));
+    assert_eq!(retried["result"]["isError"], false);
+    assert_eq!(retried["result"]["structuredContent"]["data"]["state"], "kept_active");
+
+    let win = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_window",
+            "arguments": { "visible": false }
+        }
+    }));
+    assert_eq!(win["result"]["structuredContent"]["ok"], true);
+
+    // 6. gemini_update_config rejects max_inline_response_chars < 256, and live-reloads inside stdio server!
+    let bad_cfg = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_update_config",
+            "arguments": { "max_inline_response_chars": 10 }
+        }
+    }));
+    assert_eq!(bad_cfg["result"]["isError"], true);
+
+    let ok_cfg = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_update_config",
+            "arguments": { "max_concurrency": 9 }
+        }
+    }));
+    assert_eq!(ok_cfg["result"]["isError"], false);
+    let modes = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": { "name": "gemini_list_modes", "arguments": {} }
+    }));
+    assert_eq!(
+        modes["result"]["structuredContent"]["concurrency_defaults"]["max_concurrency"],
+        9
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+    srv.stop();
+    sched.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mcp_stdio_is_non_blocking_and_honors_notifications_cancelled() {
+    let dir = std::env::temp_dir().join(format!("gwm_mcp_conc_{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    cfg.bridge_port = 0;
+    cfg.auto_start_gui = false;
+    cfg.save().unwrap();
+
+    let store = AppStore::new(cfg.clone(), "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    let sched = Scheduler::new(store.clone(), Arc::new(mock.clone()));
+    // Intentionally do NOT start scheduler so the queued task stays non-terminal while waited on.
+    let rec = sched
+        .enqueue_subtask(gemini_web_mcp::models::SubtaskSpec {
+            subtask_id: Some("slow_wait".into()),
+            parent_task_id: Some("conc_batch".into()),
+            title: Some("slow wait".into()),
+            prompt: "stay queued".into(),
+            task_mode: None,
+            model: None,
+            skills: vec![],
+            keep_context: Some(false),
+            auto_delete_on_collect: Some(false),
+            humanize_mode: None,
+            typing_preset: None,
+            drive_output: Some(gemini_web_mcp::models::DriveOutputMode::Off),
+            drive_folder_id: None,
+            expected_output_format: None,
+            attachments: vec![],
+            attach_dirs: vec![],
+            strict_attachments: false,
+            depends_on: vec![],
+            priority: 0,
+            timeout_secs: Some(60),
+            inject_upstream_outputs: false,
+            upstream_mode: gemini_web_mcp::models::UpstreamMode::Summary,
+            wait: false,
+            wait_timeout_secs: None,
+        })
+        .unwrap();
+
+    let token = generate_token();
+    let srv = BridgeHttpServer::start(sched.clone(), "127.0.0.1", 0, token.clone()).unwrap();
+    let info = gemini_web_mcp::bridge_http::make_daemon_info(&cfg, srv.port(), token.clone(), "mock");
+    gemini_web_mcp::bridge_http::write_daemon_info(&cfg.data_dir, &info).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_gemini-web-mcp");
+    let mut child = Command::new(exe)
+        .arg("mcp")
+        .arg("--data-dir")
+        .arg(&dir)
+        .arg("--no-autostart")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Start a long wait (id=100) AND immediately send ping (id=101).
+    let wait_req = json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "tools/call",
+        "params": {
+            "name": "gemini_wait_for_conversation",
+            "arguments": { "conv_id": rec.conv_id, "timeout_secs": 30 },
+            "_meta": { "progressToken": "tok-100" }
+        }
+    });
+    let ping_req = json!({ "jsonrpc": "2.0", "id": 101, "method": "ping", "params": {} });
+    writeln!(stdin, "{wait_req}").unwrap();
+    writeln!(stdin, "{ping_req}").unwrap();
+    stdin.flush().unwrap();
+
+    // Ping (id=101) MUST arrive BEFORE wait (id=100) finishes — proves zero head-of-line blocking!
+    let mut line = String::new();
+    let t0 = std::time::Instant::now();
+    stdout.read_line(&mut line).unwrap();
+    let first: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(first["id"], 101, "ping must not be blocked behind wait, got: {first}");
+    assert!(t0.elapsed().as_secs() < 3, "ping took too long: {:?}", t0.elapsed());
+
+    // 2. Send notifications/cancelled for id=100 AND also transition the task so the HTTP slice returns immediately.
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 100 } })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    sched.cancel_conversation(&rec.conv_id).unwrap();
+
+    // Expect JSON-RPC error -32800 (Request cancelled) for id=100.
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let second: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(second["id"], 100);
+    assert_eq!(second["error"]["code"], -32800);
+
+    // 3. Verify notifications/cancelled works WITHOUT _meta.progressToken and WITHOUT cancelling
+    //    the underlying task (must abort via 4s wait slice rather than hanging for 30s).
+    let rec2 = sched
+        .enqueue_subtask(gemini_web_mcp::models::SubtaskSpec {
+            title: Some("no progress token cancel".into()),
+            parent_task_id: Some("stdio_cancel_no_tok".into()),
+            subtask_id: Some("w2".into()),
+            prompt: "waiting without progressToken".into(),
+            task_mode: Some("task".into()),
+            model: None,
+            skills: vec![],
+            humanize_mode: None,
+            typing_preset: None,
+            keep_context: None,
+            auto_delete_on_collect: None,
+            drive_output: Some(gemini_web_mcp::models::DriveOutputMode::Off),
+            drive_folder_id: None,
+            expected_output_format: None,
+            attachments: vec![],
+            attach_dirs: vec![],
+            strict_attachments: false,
+            depends_on: vec!["never_finishes_2".into()],
+            priority: 0,
+            timeout_secs: Some(60),
+            inject_upstream_outputs: false,
+            upstream_mode: gemini_web_mcp::models::UpstreamMode::Summary,
+            wait: false,
+            wait_timeout_secs: None,
+        })
+        .unwrap();
+    let t_cancel = std::time::Instant::now();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "gemini_wait_for_conversation",
+                "arguments": { "conv_id": rec2.conv_id, "timeout_secs": 30 }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 102 } })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let third: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(third["id"], 102);
+    assert_eq!(third["error"]["code"], -32800);
+    assert!(
+        t_cancel.elapsed().as_secs() < 8,
+        "cancel without progressToken took too long: {:?}",
+        t_cancel.elapsed()
+    );
+
+    // 4. Screenshot of a Failed/Cancelled conversation must not leak a reopened tab.
+    assert_eq!(mock.open_tab_count(), 0);
+    let shot = gemini_web_mcp::mcp::dispatch_tool_call(
+        &cfg,
+        false,
+        "gemini_screenshot",
+        &json!({ "conv_id": rec.conv_id, "save_to_disk": false }),
+    )
+    .unwrap();
+    assert_eq!(shot["ok"], true);
+    assert_eq!(
+        mock.open_tab_count(),
+        0,
+        "screenshot of non-live/non-kept conversation leaked a browser tab"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+    srv.stop();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn screenshot_cold_tab_probes_hydration_and_retries_transient_capture_preview_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "gwm_cold_shot_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg = AppConfig::load_or_create(Some(dir.clone())).unwrap();
+    let store = AppStore::new(cfg.clone(), "mock").unwrap();
+    let mock = Arc::new(MockBrowserDriver::new());
+    let sched = Scheduler::new(store.clone(), mock.clone());
+    sched.start();
+
+    let token = generate_token();
+    let srv = BridgeHttpServer::start(sched.clone(), "127.0.0.1", 0, token.clone()).unwrap();
+    let client = BridgeClient {
+        host: "127.0.0.1".into(),
+        port: srv.port(),
+        token,
+    };
+
+    // Create a KeptActive conversation and close its tab to simulate a cold-restarted daemon.
+    let sub = client
+        .post(
+            "/api/subtasks",
+            &json!({
+                "title": "cold screenshot test",
+                "prompt": "hello",
+                "keep_context": true,
+                "wait": true,
+                "wait_timeout_secs": 10
+            }),
+        )
+        .unwrap();
+    let cid = sub["data"]["conv_id"].as_str().unwrap().to_string();
+    gemini_web_mcp::driver::BrowserDriver::close_tab(mock.as_ref(), &cid).unwrap();
+    assert_eq!(mock.open_tab_count(), 0);
+
+    let probes_before_cold = mock.probe_calls(&cid);
+    mock.set_screenshot_transient_failures(&cid, 2);
+
+    // Cold screenshot must probe DOM hydration AND retry transient 0x8007139F failures.
+    let shot1 = client
+        .post(
+            "/api/screenshot",
+            &json!({ "conv_id": cid, "save_to_disk": false }),
+        )
+        .unwrap();
+    assert_eq!(shot1["ok"], true);
+    assert_eq!(mock.screenshot_attempts(&cid), 3);
+    assert!(
+        mock.probe_calls(&cid) > probes_before_cold,
+        "newly reopened cold tab must run DOM hydration probe before capture"
+    );
+    assert_eq!(
+        mock.open_tab_count(),
+        1,
+        "KeptActive tab should remain open after screenshot"
+    );
+
+    // Second screenshot on the already-open warm tab must skip redundant hydration probing.
+    let probes_after_cold = mock.probe_calls(&cid);
+    let shot2 = client
+        .post(
+            "/api/screenshot",
+            &json!({ "conv_id": cid, "save_to_disk": false }),
+        )
+        .unwrap();
+    assert_eq!(shot2["ok"], true);
+    assert_eq!(
+        mock.probe_calls(&cid),
+        probes_after_cold,
+        "already-open tab must not re-run cold-tab hydration probe"
+    );
 
     srv.stop();
     sched.stop();

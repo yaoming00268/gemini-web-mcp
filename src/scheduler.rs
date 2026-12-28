@@ -1,15 +1,18 @@
 use crate::config::HumanizeMode;
-use crate::drive::{ensure_artifact_subdir, DriveCollector};
+use crate::drive::{ensure_artifact_subdir, pack_dir_to_markdown, DriveCollector};
 use crate::driver::BrowserDriver;
 use crate::humanizer::humanize_prompt;
 use crate::models::{
-    ConversationRecord, ConversationState, ConversationTurn, DriveOutputMode, PendingFollowup,
-    SubtaskSpec, TaskMode,
+    AttachmentKind, AttachmentSpec, ConversationRecord, ConversationState, ConversationTurn,
+    DriveOutputMode, PendingFollowup, SubtaskSpec, TaskMode, UpstreamMode,
 };
 use crate::state::AppStore;
 use crate::typing::{build_typing_plan, TypingStep};
 use anyhow::Result;
 use chrono::Utc;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -21,6 +24,7 @@ pub struct Scheduler {
     store: AppStore,
     driver: Arc<dyn BrowserDriver>,
     running: Arc<AtomicBool>,
+    active_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl Scheduler {
@@ -29,6 +33,32 @@ impl Scheduler {
             store,
             driver,
             running: Arc::new(AtomicBool::new(false)),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn register_worker_cancel(&self, conv_id: &str) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        let mut g = self.active_cancels.lock();
+        if let Some(prev) = g.insert(conv_id.to_string(), token.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+        token
+    }
+
+    fn cancel_worker_token(&self, conv_id: &str) {
+        let g = self.active_cancels.lock();
+        if let Some(tok) = g.get(conv_id) {
+            tok.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn clear_worker_token(&self, conv_id: &str, token: &Arc<AtomicBool>) {
+        let mut g = self.active_cancels.lock();
+        if let Some(existing) = g.get(conv_id) {
+            if Arc::ptr_eq(existing, token) {
+                g.remove(conv_id);
+            }
         }
     }
 
@@ -162,6 +192,11 @@ impl Scheduler {
         } else {
             ConversationState::WaitingDeps
         };
+        let mut attachments = spec.attachments;
+        if !spec.attach_dirs.is_empty() {
+            let packed = pack_attach_dirs(&cfg.data_dir, &conv_id, &spec.attach_dirs)?;
+            attachments.extend(packed);
+        }
         let now = Utc::now();
         let record = ConversationRecord {
             conv_id: conv_id.clone(),
@@ -190,6 +225,8 @@ impl Scheduler {
             expected_output_format: spec.expected_output_format,
             depends_on: spec.depends_on,
             inject_upstream_outputs: spec.inject_upstream_outputs,
+            upstream_mode: spec.upstream_mode,
+            strict_attachments: spec.strict_attachments,
             priority: spec.priority,
             timeout_secs: spec.timeout_secs.unwrap_or(cfg.default_timeout_secs).max(15),
             gemini_url: cfg.gemini_base_url.clone(),
@@ -200,7 +237,7 @@ impl Scheduler {
             delete_error: None,
             raw_prompt: prompt.to_string(),
             sent_prompt: String::new(),
-            attachments: spec.attachments,
+            attachments,
             attachment_results: Vec::new(),
             skill_results: Vec::new(),
             pending_followup: None,
@@ -287,52 +324,83 @@ impl Scheduler {
         skills: Vec<String>,
         attachments: Vec<crate::models::AttachmentSpec>,
     ) -> Result<ConversationRecord> {
+        self.enqueue_followup_ext(
+            conv_id,
+            prompt,
+            humanize_mode,
+            keep_context,
+            drive_output,
+            drive_folder_id,
+            model,
+            skills,
+            attachments,
+            Vec::new(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_followup_ext(
+        &self,
+        conv_id: &str,
+        prompt: String,
+        humanize_mode: Option<HumanizeMode>,
+        keep_context: Option<bool>,
+        drive_output: Option<DriveOutputMode>,
+        drive_folder_id: Option<String>,
+        model: Option<String>,
+        skills: Vec<String>,
+        mut attachments: Vec<crate::models::AttachmentSpec>,
+        attach_dirs: Vec<PathBuf>,
+        strict_attachments: bool,
+    ) -> Result<ConversationRecord> {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
             anyhow::bail!("follow-up prompt cannot be empty");
         }
-        let cfg = self.store.config();
-        let rec = self
-            .store
-            .get_conversation(conv_id)
-            .ok_or_else(|| anyhow::anyhow!("conversation not found: {conv_id}"))?;
-        if rec.deleted_remote || rec.state == ConversationState::Deleted {
-            anyhow::bail!("conversation {conv_id} has already been deleted on Gemini Web; cannot send follow-up");
-        }
-        if rec.state.occupies_live_slot() {
-            anyhow::bail!("conversation {conv_id} is currently busy ({:?})", rec.state);
+        let cfg_snap = self.store.config();
+        if !attach_dirs.is_empty() {
+            let packed = pack_attach_dirs(&cfg_snap.data_dir, conv_id, &attach_dirs)?;
+            attachments.extend(packed);
         }
 
-        let launch_now = self.store.live_slots_used() < cfg.max_concurrency;
-        let updated = self
-            .store
-            .update_conversation(conv_id, |c| {
-                let next_keep = keep_context.unwrap_or(c.keep_context);
-                c.keep_context = next_keep;
-                c.auto_delete_on_collect = if next_keep {
-                    false
-                } else {
-                    cfg.default_auto_delete_on_collect
-                };
-                c.pending_followup = Some(PendingFollowup {
-                    raw_prompt: prompt.clone(),
-                    humanize_mode: humanize_mode.unwrap_or(c.humanize_mode),
-                    typing_preset: c.typing_preset,
-                    drive_output: drive_output.unwrap_or(c.drive_output),
-                    drive_folder_id: drive_folder_id.or_else(|| c.drive_folder_id.clone()),
-                    model,
-                    skills: crate::models::normalize_skill_names(&skills),
-                    attachments: attachments.clone(),
-                });
-                c.state = if launch_now {
-                    ConversationState::Launching
-                } else {
-                    ConversationState::Queued
-                };
-                c.error = None;
-                c.clone()
-            })?
-            .unwrap();
+        // Validate state, check slot availability, and transition atomically under one write lock.
+        let (updated, launch_now) = self.store.atomic_conversation_op(conv_id, |c, live_used, cfg| {
+            if c.deleted_remote || c.state == ConversationState::Deleted {
+                anyhow::bail!(
+                    "conversation {conv_id} has already been deleted on Gemini Web; cannot send follow-up"
+                );
+            }
+            if c.state.occupies_live_slot() {
+                anyhow::bail!("conversation {conv_id} is currently busy ({:?})", c.state);
+            }
+            let launch_now = live_used < cfg.max_concurrency;
+            let next_keep = keep_context.unwrap_or(c.keep_context);
+            c.keep_context = next_keep;
+            c.auto_delete_on_collect = if next_keep {
+                false
+            } else {
+                cfg.default_auto_delete_on_collect
+            };
+            c.pending_followup = Some(PendingFollowup {
+                raw_prompt: prompt.clone(),
+                humanize_mode: humanize_mode.unwrap_or(c.humanize_mode),
+                typing_preset: c.typing_preset,
+                drive_output: drive_output.unwrap_or(c.drive_output),
+                drive_folder_id: drive_folder_id.or_else(|| c.drive_folder_id.clone()),
+                model,
+                skills: crate::models::normalize_skill_names(&skills),
+                attachments: attachments.clone(),
+                strict_attachments,
+            });
+            c.state = if launch_now {
+                ConversationState::Launching
+            } else {
+                ConversationState::Queued
+            };
+            c.error = None;
+            Ok((c.clone(), launch_now))
+        })?;
 
         if launch_now {
             let me = self.clone();
@@ -349,6 +417,96 @@ impl Scheduler {
                 "Follow-up queued because max_concurrency slots are currently occupied",
             );
         }
+        Ok(updated)
+    }
+
+    /// Cancel an active, queued, or waiting conversation immediately and release its browser tab.
+    pub fn cancel_conversation(&self, conv_id: &str) -> Result<ConversationRecord> {
+        let (updated, did_cancel) = self.store.atomic_conversation_op(conv_id, |c, _live, _cfg| {
+            if c.state.is_terminal() {
+                return Ok((c.clone(), false));
+            }
+            self.cancel_worker_token(conv_id);
+            c.state = ConversationState::Cancelled;
+            c.pending_followup = None;
+            c.error = Some("cancelled by agent".to_string());
+            c.completed_at = Some(Utc::now());
+            Ok((c.clone(), true))
+        })?;
+        if did_cancel {
+            let _ = self.driver.close_tab(conv_id);
+            let _ = self.store.propagate_failed_deps();
+            self.store.log(
+                "warn",
+                "cancel",
+                Some(conv_id),
+                "Cancelled conversation and released browser tab slot",
+            );
+            self.tick();
+        }
+        Ok(updated)
+    }
+
+    /// Retry a failed/crashed/cancelled/walled conversation (optionally resetting to a fresh chat URL).
+    pub fn retry_conversation(
+        &self,
+        conv_id: &str,
+        reset_remote: bool,
+        prompt_override: Option<String>,
+    ) -> Result<ConversationRecord> {
+        // Step 1: Validate preconditions and reserve the record atomically BEFORE touching any tab,
+        // so retrying an active conversation errors cleanly without killing its live worker or tab.
+        self.store.atomic_conversation_op(conv_id, |c, _live, _cfg| {
+            if c.state.occupies_live_slot() {
+                anyhow::bail!(
+                    "conversation {conv_id} is currently active ({:?}); cancel it first",
+                    c.state
+                );
+            }
+            if (c.deleted_remote || c.state == ConversationState::Deleted) && !reset_remote {
+                anyhow::bail!(
+                    "conversation {conv_id} was already deleted remotely; pass reset_remote=true to re-run in a new chat"
+                );
+            }
+            c.state = ConversationState::Launching;
+            Ok(())
+        })?;
+
+        // Step 2: Safely close any leftover tab while the record is reserved (no worker can race).
+        let _ = self.driver.close_tab(conv_id);
+
+        // Step 3: Reset fields and transition into Queued / WaitingDeps.
+        let updated = self.store.atomic_conversation_op(conv_id, |c, _live, cfg| {
+            if let Some(ref p) = prompt_override {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    c.raw_prompt = trimmed.to_string();
+                }
+            }
+            if reset_remote || c.remote_chat_id.is_none() || c.deleted_remote {
+                c.gemini_url = cfg.gemini_base_url.clone();
+                c.remote_chat_id = None;
+                c.deleted_remote = false;
+                c.delete_error = None;
+            }
+            c.retry_count = 0;
+            c.error = None;
+            c.completed_at = None;
+            c.pending_followup = None;
+            c.state = if c.depends_on.is_empty() {
+                ConversationState::Queued
+            } else {
+                ConversationState::WaitingDeps
+            };
+            Ok(c.clone())
+        })?;
+        self.store.log(
+            "info",
+            "retry",
+            Some(conv_id),
+            format!("Re-queued conversation for retry (reset_remote={reset_remote})"),
+        );
+        self.tick();
         Ok(updated)
     }
 
@@ -404,6 +562,10 @@ impl Scheduler {
 
         if !force && rec.state.occupies_live_slot() {
             anyhow::bail!("conversation {conv_id} is currently busy ({:?}); wait for it or pass force=true", rec.state);
+        }
+        if force {
+            // Abort any running worker thread so it stops touching the tab or overwriting state.
+            self.cancel_worker_token(conv_id);
         }
         let prev_state = rec.state;
 
@@ -571,39 +733,89 @@ impl Scheduler {
     }
 
     fn run_conversation_turn(&self, conv_id: &str, is_followup: bool) {
+        let cancel_token = self.register_worker_cancel(conv_id);
+        struct CancelGuard<'a> {
+            sched: &'a Scheduler,
+            conv_id: String,
+            token: Arc<AtomicBool>,
+        }
+        impl Drop for CancelGuard<'_> {
+            fn drop(&mut self) {
+                self.sched.clear_worker_token(&self.conv_id, &self.token);
+            }
+        }
+        let _cancel_guard = CancelGuard {
+            sched: self,
+            conv_id: conv_id.to_string(),
+            token: cancel_token.clone(),
+        };
+        let is_cancelled = || cancel_token.load(Ordering::SeqCst);
+
         let cfg = self.store.config();
-        let rec = match self.store.get_conversation(conv_id) {
+        // Hydrate latest_response from artifact_path if state.json was compacted across restart
+        // so follow-up baseline_resp_text comparisons never treat the prior turn as new output.
+        let rec = match self.store.get_conversation_hydrated(conv_id) {
             Some(r) => r,
             None => return,
         };
-
-        // 1. Open or reuse embedded browser tab at the conversation's URL.
-        if let Err(e) = self.driver.ensure_tab(conv_id, &rec.gemini_url) {
-            self.mark_crash_or_fail(conv_id, format!("failed to open tab: {e}"));
+        if is_cancelled() {
             return;
         }
 
-        // Wait briefly for initial SPA load on real WebView2.
-        if self.driver.real_delays() {
+        // 1. Open or reuse embedded browser tab at the conversation's URL.
+        let tab_newly_created = match self.driver.ensure_tab(conv_id, &rec.gemini_url) {
+            Ok(created) => created,
+            Err(e) => {
+                if !is_cancelled() {
+                    self.mark_crash_or_fail(conv_id, format!("failed to open tab: {e}"), true);
+                }
+                return;
+            }
+        };
+
+        // Wait briefly for initial SPA load on real WebView2 only when a new tab was opened.
+        if tab_newly_created && self.driver.real_delays() {
             thread::sleep(Duration::from_millis(1800));
+        }
+        if is_cancelled() {
+            return;
         }
 
         // 2. Probe DOM for login/CAPTCHA/rate-limit walls before typing anything.
-        // Wait for both composer AND OneBar account marker (up to ~10 attempts) and auto-refresh once
-        // if the initial SPA load stalls blank.
+        // Wait for composer + OneBar account marker (and mode/model toolbar on initial turn when needed)
+        // and auto-refresh once if the initial SPA load stalls blank.
+        let needs_toolbar = !is_followup
+            && (rec.task_mode != TaskMode::Default
+                || crate::models::resolve_effective_model(
+                    rec.model.as_deref(),
+                    cfg.default_model.as_deref(),
+                    &rec.raw_prompt,
+                )
+                .is_some());
         let mut probe = None;
         let max_attempts = if self.driver.real_delays() { 10 } else { 1 };
         let mut auto_refreshed = false;
         for attempt in 0..max_attempts {
+            if is_cancelled() {
+                return;
+            }
             match self
                 .driver
                 .probe(conv_id, &cfg.selectors, rec.remote_chat_id.as_deref())
             {
                 Ok(p) => {
+                    let toolbar_ready = !needs_toolbar || p.mode_button_found || attempt >= 5;
+                    // On follow-up turns (e.g. reopened tab after daemon restart), wait for
+                    // prior conversation history to hydrate so baseline_resp_count is accurate and
+                    // Angular route hydration doesn't swallow the typed follow-up.
+                    let history_ready = !is_followup
+                        || rec.turns.is_empty()
+                        || p.response_count > 0
+                        || attempt >= 8;
                     let definitive = p.login_wall
                         || p.challenge_wall
                         || p.rate_limited
-                        || (p.input_found && p.logged_in);
+                        || (p.input_found && p.logged_in && toolbar_ready && history_ready);
                     let stalled_blank = self.driver.real_delays()
                         && !auto_refreshed
                         && attempt == 4
@@ -630,15 +842,20 @@ impl Scheduler {
                     }
                 }
                 Err(e) => {
-                    self.mark_crash_or_fail(conv_id, format!("DOM probe failed: {e}"));
+                    if !is_cancelled() {
+                        self.mark_crash_or_fail(conv_id, format!("DOM probe failed: {e}"), true);
+                    }
                     return;
                 }
             }
         }
+        if is_cancelled() {
+            return;
+        }
         let probe = match probe {
             Some(p) => p,
             None => {
-                self.mark_crash_or_fail(conv_id, "DOM probe returned no data".into());
+                self.mark_crash_or_fail(conv_id, "DOM probe returned no data".into(), true);
                 return;
             }
         };
@@ -675,6 +892,7 @@ impl Scheduler {
                 probe
                     .diagnostic_note
                     .unwrap_or_else(|| "Gemini prompt input box not found".into()),
+                true,
             );
             return;
         }
@@ -693,7 +911,15 @@ impl Scheduler {
         }
 
         // Capture prior response count so follow-up turns detect the NEW response accurately.
-        let baseline_resp_count = probe.response_count;
+        // If a reopened follow-up tab had not yet hydrated prior history when probing ended
+        // (`probe.response_count == 0`), fall back to `rec.turns.len()` so late hydration of
+        // Turn 1..N is not falsely mis-harvested as the new turn's response.
+        let baseline_resp_count =
+            if is_followup && !rec.turns.is_empty() && probe.response_count == 0 {
+                rec.turns.len()
+            } else {
+                probe.response_count
+            };
         let baseline_resp_text = if is_followup {
             rec.latest_response.clone()
         } else {
@@ -725,8 +951,8 @@ impl Scheduler {
             (rec.mode_applied.unwrap_or(true), rec.mode_note.clone())
         };
 
-        // 3b. Prepare prompt text + optional model selection + optional @skills.
-        let (mut raw_prompt, h_mode, t_preset, drive_mode, drive_folder, turn_model, turn_skills, turn_attachments) =
+        // 3b. Prepare prompt text + optional model selection + optional @skills + upstream propagation.
+        let (mut raw_prompt, h_mode, t_preset, drive_mode, drive_folder, turn_model, turn_skills, turn_attachments, strict_attachments) =
             if is_followup {
                 match rec.pending_followup.clone() {
                     Some(pf) => (
@@ -738,18 +964,102 @@ impl Scheduler {
                         pf.model,
                         pf.skills,
                         pf.attachments,
+                        pf.strict_attachments,
                     ),
                     None => {
-                        self.mark_crash_or_fail(conv_id, "missing pending follow-up payload".into());
+                        self.mark_crash_or_fail(conv_id, "missing pending follow-up payload".into(), false);
                         return;
                     }
                 }
             } else {
                 let mut p = rec.raw_prompt.clone();
-                if rec.inject_upstream_outputs && !rec.depends_on.is_empty() {
-                    let summary = self.store.upstream_summary(&rec.depends_on, 2400);
-                    if !summary.is_empty() {
-                        p = format!("{p}\n\n{summary}");
+                let mut atts = rec.attachments.clone();
+                let should_propagate = !rec.depends_on.is_empty()
+                    && (rec.inject_upstream_outputs || rec.upstream_mode != UpstreamMode::Summary);
+                if should_propagate {
+                    match rec.upstream_mode {
+                        UpstreamMode::Summary => {
+                            let summary = self.store.upstream_summary(
+                                &rec.parent_task_id,
+                                &rec.depends_on,
+                                2400,
+                            );
+                            if !summary.is_empty() {
+                                p = format!("{p}\n\n{summary}");
+                            }
+                        }
+                        UpstreamMode::AttachArtifact => {
+                            let ups = self
+                                .store
+                                .upstream_records(&rec.parent_task_id, &rec.depends_on);
+                            let mut notes = Vec::new();
+                            for (dep, up) in ups {
+                                let chosen = up
+                                    .drive_artifact
+                                    .as_ref()
+                                    .map(|d| d.local_path.clone())
+                                    .filter(|path| path.is_file())
+                                    .or_else(|| {
+                                        up.artifact_path
+                                            .clone()
+                                            .filter(|path| path.is_file())
+                                    });
+                                if let Some(path) = chosen {
+                                    let fname = format!(
+                                        "upstream_{}.md",
+                                        dep.chars()
+                                            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                                            .collect::<String>()
+                                    );
+                                    atts.push(AttachmentSpec {
+                                        kind: AttachmentKind::File,
+                                        path: Some(path),
+                                        drive_url: None,
+                                        filename: Some(fname.clone()),
+                                        mime_type: Some("text/markdown".to_string()),
+                                    });
+                                    notes.push(format!(
+                                        "[Upstream {dep} - {} attached as file `{fname}`]",
+                                        up.title
+                                    ));
+                                } else {
+                                    let snippet: String = up.latest_response.chars().take(1200).collect();
+                                    notes.push(format!("[Upstream {dep} - {}]\n{snippet}", up.title));
+                                }
+                            }
+                            if !notes.is_empty() {
+                                p = format!("{p}\n\n{}", notes.join("\n"));
+                            }
+                        }
+                        UpstreamMode::DriveLink => {
+                            let ups = self
+                                .store
+                                .upstream_records(&rec.parent_task_id, &rec.depends_on);
+                            let mut lines = Vec::new();
+                            for (dep, up) in ups {
+                                let url = up
+                                    .drive_artifact
+                                    .as_ref()
+                                    .and_then(|d| d.web_url.clone())
+                                    .or_else(|| up.detected_drive_urls.first().cloned());
+                                if let Some(u) = url {
+                                    lines.push(format!("[Upstream {dep} - {} Drive Link]: {u}", up.title));
+                                } else if let Some(ref ap) = up.artifact_path {
+                                    let snippet: String = up.latest_response.chars().take(600).collect();
+                                    lines.push(format!(
+                                        "[Upstream {dep} - {} (local: {})]\n{snippet}",
+                                        up.title,
+                                        ap.display()
+                                    ));
+                                } else {
+                                    let snippet: String = up.latest_response.chars().take(600).collect();
+                                    lines.push(format!("[Upstream {dep} - {}]\n{snippet}", up.title));
+                                }
+                            }
+                            if !lines.is_empty() {
+                                p = format!("{p}\n\n{}", lines.join("\n\n"));
+                            }
+                        }
                     }
                 }
                 (
@@ -760,15 +1070,29 @@ impl Scheduler {
                     rec.drive_folder_id.clone(),
                     rec.model.clone(),
                     rec.skills.clone(),
-                    rec.attachments.clone(),
+                    atts,
+                    rec.strict_attachments,
                 )
             };
 
-        let resolved_model = crate::models::resolve_effective_model(
-            turn_model.as_deref(),
-            cfg.default_model.as_deref(),
-            &raw_prompt,
-        );
+        if is_cancelled() {
+            return;
+        }
+
+        // On follow-up turns, only switch models if the caller explicitly specified `--model` / `model`
+        // for this follow-up; otherwise keep the conversation's existing model without clicking the
+        // model picker unnecessarily (which can fail/toggle on already-active Task chats).
+        let resolved_model = if is_followup {
+            turn_model
+                .as_deref()
+                .and_then(|m| crate::models::resolve_effective_model(Some(m), None, &raw_prompt))
+        } else {
+            crate::models::resolve_effective_model(
+                turn_model.as_deref(),
+                cfg.default_model.as_deref(),
+                &raw_prompt,
+            )
+        };
         let (model_applied, model_note) = if let Some(ref req_model) = resolved_model {
             match self.driver.switch_model(conv_id, &cfg.selectors, req_model) {
                 Ok(rep) => {
@@ -791,6 +1115,9 @@ impl Scheduler {
         if !turn_attachments.is_empty() {
             let mut drive_links_to_append: Vec<String> = Vec::new();
             for att in &turn_attachments {
+                if is_cancelled() {
+                    return;
+                }
                 let res = self.deliver_one_attachment(conv_id, &cfg, att, &mut drive_links_to_append);
                 self.store.log(
                     if res.ok { "info" } else { "warn" },
@@ -809,6 +1136,30 @@ impl Scheduler {
             let _ = self.store.update_conversation(conv_id, |c| {
                 c.attachment_results = attachment_results.clone();
             });
+            if strict_attachments {
+                let failed_atts: Vec<String> = attachment_results
+                    .iter()
+                    .filter(|r| !r.ok)
+                    .map(|r| {
+                        format!(
+                            "{} ({})",
+                            r.label,
+                            r.error.as_deref().unwrap_or("attachment failed")
+                        )
+                    })
+                    .collect();
+                if !failed_atts.is_empty() {
+                    self.mark_crash_or_fail(
+                        conv_id,
+                        format!(
+                            "strict_attachments enabled and attachment(s) failed: {}",
+                            failed_atts.join("; ")
+                        ),
+                        false,
+                    );
+                    return;
+                }
+            }
         }
 
         let seed = fastrand::u64(..);
@@ -844,8 +1195,13 @@ impl Scheduler {
         });
 
         // 5. Focus composer (clears stale draft), invoke any @skills FIRST, then type/paste prompt.
+        if is_cancelled() {
+            return;
+        }
         if let Err(e) = self.driver.focus_input(conv_id, &cfg.selectors) {
-            self.mark_crash_or_fail(conv_id, format!("failed to focus input: {e}"));
+            if !is_cancelled() {
+                self.mark_crash_or_fail(conv_id, format!("failed to focus input: {e}"), true);
+            }
             return;
         }
         let mut skill_results: Vec<crate::models::SkillInvokeResult> = Vec::new();
@@ -893,6 +1249,9 @@ impl Scheduler {
         let has_skill_chip = skill_results.iter().any(|s| s.applied);
         let typing_start = Instant::now();
         for step in &plan.steps {
+            if is_cancelled() {
+                return;
+            }
             if matches!(step, TypingStep::Submit) {
                 break;
             }
@@ -912,23 +1271,31 @@ impl Scheduler {
                     thread::sleep(Duration::from_millis(d));
                 }
             }
+            if is_cancelled() {
+                return;
+            }
             if !matches!(
                 step,
                 TypingStep::Pause { .. } | TypingStep::PreSubmitPause { .. }
             ) {
                 if let Err(e) = self.driver.run_typing_step(conv_id, &cfg.selectors, step) {
-                    self.mark_crash_or_fail(conv_id, format!("typing step failed: {e}"));
+                    if !is_cancelled() {
+                        self.mark_crash_or_fail(conv_id, format!("typing step failed: {e}"), true);
+                    }
                     return;
                 }
             }
+        }
+        if is_cancelled() {
+            return;
         }
         plan.telemetry.actual_duration_ms = typing_start.elapsed().as_millis() as u64;
 
         // Verify composer matches target text before pressing Send (guards against rich-editor quirks).
         // When an interactive `@skill` mention chip is present, NEVER call destructive `sync_input_exact`.
         if let Ok(actual) = self.driver.read_input_text(conv_id, &cfg.selectors) {
-            let norm_a = actual.replace("\r\n", "\n").trim().to_string();
-            let norm_e = plan.target_text.replace("\r\n", "\n").trim().to_string();
+            let norm_a = normalize_composer_cmp(&actual);
+            let norm_e = normalize_composer_cmp(&plan.target_text);
             if has_skill_chip || !skill_results.is_empty() {
                 if !norm_e.is_empty() && !norm_a.contains(&norm_e) {
                     let _ = self.driver.append_composer_separator(conv_id, &cfg.selectors);
@@ -940,7 +1307,9 @@ impl Scheduler {
                             delay_ms: 0,
                         },
                     ) {
-                        self.mark_crash_or_fail(conv_id, format!("non-destructive prompt append failed: {e}"));
+                        if !is_cancelled() {
+                            self.mark_crash_or_fail(conv_id, format!("non-destructive prompt append failed: {e}"), true);
+                        }
                         return;
                     }
                     self.store.log(
@@ -959,7 +1328,9 @@ impl Scheduler {
                         "Editor text diverged slightly during rich-text typing; synced exact prompt before submit",
                     ),
                     Err(e) => {
-                        self.mark_crash_or_fail(conv_id, format!("editor sync failed before submit: {e}"));
+                        if !is_cancelled() {
+                            self.mark_crash_or_fail(conv_id, format!("editor sync failed before submit: {e}"), true);
+                        }
                         return;
                     }
                 }
@@ -967,8 +1338,16 @@ impl Scheduler {
         }
 
         // Submit.
+        if is_cancelled() {
+            return;
+        }
         if let Err(e) = self.driver.submit(conv_id, &cfg.selectors) {
-            self.mark_crash_or_fail(conv_id, format!("submit failed: {e}"));
+            if !is_cancelled() {
+                self.mark_crash_or_fail(conv_id, format!("submit failed: {e}"), true);
+            }
+            return;
+        }
+        if is_cancelled() {
             return;
         }
         let _ = self.store.update_conversation(conv_id, |c| {
@@ -980,8 +1359,16 @@ impl Scheduler {
         // 6. Wait for Gemini Web response generation to start and stabilize.
         let wait_started = Instant::now();
         let deadline = wait_started + Duration::from_secs(rec.timeout_secs);
+        // Task / Agent / DeepResearch modes can pause briefly between subagent phases;
+        // enforce a safer minimum stability window on real browsers to avoid premature harvest.
+        let min_stable_ms = match rec.task_mode {
+            TaskMode::Task | TaskMode::Agent | TaskMode::DeepResearch => {
+                cfg.response_stable_ms.max(5500)
+            }
+            _ => cfg.response_stable_ms,
+        };
         let stable_needed = if self.driver.real_delays() {
-            Duration::from_millis(cfg.response_stable_ms)
+            Duration::from_millis(min_stable_ms)
         } else {
             Duration::from_millis(15)
         };
@@ -995,6 +1382,9 @@ impl Scheduler {
         let mut persisted_remote_id = rec.remote_chat_id.clone();
 
         loop {
+            if is_cancelled() {
+                return;
+            }
             let sleep_dur = if self.driver.real_delays() {
                 let elapsed = wait_started.elapsed();
                 if elapsed >= Duration::from_secs(60) {
@@ -1008,13 +1398,21 @@ impl Scheduler {
                 self.driver.poll_interval()
             };
             thread::sleep(sleep_dur);
+            if is_cancelled() {
+                return;
+            }
             let poll = match self.driver.poll_response(conv_id, &cfg.selectors) {
                 Ok(p) => p,
                 Err(e) => {
-                    self.mark_crash_or_fail(conv_id, format!("poll failed: {e}"));
+                    if !is_cancelled() {
+                        self.mark_crash_or_fail(conv_id, format!("poll failed: {e}"), true);
+                    }
                     return;
                 }
             };
+            if is_cancelled() {
+                return;
+            }
             if poll.login_wall {
                 self.store.set_login_state(false, "登录会话已过期，请在内置浏览器重新登录", None);
                 let _ = self.store.update_conversation(conv_id, |c| {
@@ -1053,8 +1451,11 @@ impl Scheduler {
                 }
             }
 
+            let same_as_baseline = is_followup
+                && !baseline_resp_text.trim().is_empty()
+                && poll.text.trim() == baseline_resp_text.trim();
             let is_new = poll.response_count > baseline_resp_count
-                || (!poll.text.is_empty() && poll.text != baseline_resp_text);
+                || (!poll.text.trim().is_empty() && !same_as_baseline);
             if is_new && !poll.text.trim().is_empty() {
                 saw_new_response = true;
                 if poll.text != last_text || poll.drive_links != last_drive_links {
@@ -1072,10 +1473,30 @@ impl Scheduler {
                     self.store.log("warn", "timeout", Some(conv_id), "Timed out waiting for stream end; harvesting partial output");
                     break;
                 } else {
-                    self.mark_crash_or_fail(conv_id, "timed out waiting for Gemini Web response".into());
+                    // Do NOT blindly retry a full response timeout (e.g. 480s x 2 = 24 min wasted);
+                    // surface failure cleanly so the agent can inspect or explicitly retry.
+                    self.mark_crash_or_fail(
+                        conv_id,
+                        "timed out waiting for Gemini Web response".into(),
+                        false,
+                    );
                     return;
                 }
             }
+        }
+
+        if is_cancelled() {
+            return;
+        }
+
+        // Guard against harvesting Gemini Web error stubs as successful outputs and auto-deleting them.
+        if is_gemini_transient_error_response(&last_text) {
+            self.mark_crash_or_fail(
+                conv_id,
+                format!("Gemini Web returned an error response instead of output: {}", last_text.trim()),
+                false,
+            );
+            return;
         }
 
         // 7. Harvest result durably to disk BEFORE deciding whether to delete remote conversation!
@@ -1091,7 +1512,7 @@ impl Scheduler {
             {
                 Ok(t) => t,
                 Err(e) => {
-                    self.mark_crash_or_fail(conv_id, format!("failed to persist artifact: {e}"));
+                    self.mark_crash_or_fail(conv_id, format!("failed to persist artifact: {e}"), false);
                     return;
                 }
             };
@@ -1486,15 +1907,25 @@ impl Scheduler {
         }
     }
 
-    fn mark_crash_or_fail(&self, conv_id: &str, err: String) {
+    fn mark_crash_or_fail(&self, conv_id: &str, err: String, allow_retry: bool) {
+        // CRITICAL: Close the broken browser tab FIRST before transitioning state to `Queued`,
+        // otherwise the scheduler can re-launch `conv_id` on a fresh tab and this call would
+        // destroy the newly opened tab ("poll failed: tab not found").
+        let _ = self.driver.close_tab(conv_id);
         let max_retries = self.store.config().max_crash_retries;
         let should_retry = self
             .store
             .update_conversation(conv_id, |c| {
+                // Do not overwrite an explicit Cancelled/Deleted state set concurrently.
+                if matches!(c.state, ConversationState::Cancelled | ConversationState::Deleted) {
+                    return false;
+                }
                 c.crash_count += 1;
                 c.error = Some(err.clone());
-                let can_retry = c.retry_count < max_retries
-                    && ((c.pending_followup.is_some()) || (c.latest_response.is_empty() && c.remote_chat_id.is_none()));
+                let can_retry = allow_retry
+                    && c.retry_count < max_retries
+                    && ((c.pending_followup.is_some())
+                        || (c.latest_response.is_empty() && c.remote_chat_id.is_none()));
                 if can_retry {
                     c.retry_count += 1;
                     c.state = ConversationState::Queued;
@@ -1508,7 +1939,6 @@ impl Scheduler {
             .ok()
             .flatten()
             .unwrap_or(false);
-        let _ = self.driver.close_tab(conv_id);
         self.store.log(
             if should_retry { "warn" } else { "error" },
             "watchdog",
@@ -1520,4 +1950,104 @@ impl Scheduler {
             },
         );
     }
+}
+
+/// Normalize Quill/contenteditable whitespace differences (e.g. `\r\n`, collapsed empty `<p><br></p>`)
+/// so `paste` preset does not spuriously trigger destructive `sync_input_exact`.
+fn normalize_composer_cmp(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\u{00A0}', " ")
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Detect short standalone Gemini Web error stubs so they are never falsely harvested as
+/// `Collected` and auto-deleted, without false-positiving on legitimate answers or code snippets.
+pub fn is_gemini_transient_error_response(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 200 {
+        return false;
+    }
+    if trimmed.contains('`') || trimmed.lines().filter(|l| !l.trim().is_empty()).count() > 2 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let stripped_en = low
+        .trim_start_matches("sorry, ")
+        .trim_start_matches("oops, ")
+        .trim_start_matches("error: ")
+        .trim();
+    const EN_EXACT_PREFIXES: &[&str] = &[
+        "i seem to be encountering an error",
+        "something went wrong",
+        "there was a problem generating",
+        "an error occurred",
+        "a network error occurred",
+        "unable to process your request",
+        "couldn't generate a response",
+        "could not generate a response",
+    ];
+    if EN_EXACT_PREFIXES.iter().any(|p| stripped_en.starts_with(p)) {
+        return true;
+    }
+    let stripped_zh = trimmed
+        .trim_start_matches("抱歉，")
+        .trim_start_matches("抱歉,")
+        .trim_start_matches("很抱歉，")
+        .trim_start_matches("对不起，")
+        .trim();
+    const ZH_EXACT_PREFIXES: &[&str] = &[
+        "我似乎遇到了错误",
+        "出了点问题",
+        "生成回复时出现问题",
+        "发生错误，请重试",
+        "无法处理您的请求",
+        "网络错误",
+    ];
+    ZH_EXACT_PREFIXES.iter().any(|p| stripped_zh.starts_with(p))
+}
+
+fn pack_attach_dirs(data_dir: &Path, conv_id: &str, dirs: &[PathBuf]) -> Result<Vec<AttachmentSpec>> {
+    let pack_dir = crate::config::AppConfig::artifacts_dir(data_dir).join("packed");
+    std::fs::create_dir_all(&pack_dir)?;
+    let mut specs = Vec::with_capacity(dirs.len());
+    for (idx, dir) in dirs.iter().enumerate() {
+        if !dir.is_dir() {
+            anyhow::bail!("attach_dirs path is not a directory: {}", dir.display());
+        }
+        let base_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("context")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>();
+        let safe_base = if base_name.is_empty() {
+            format!("dir_{idx}")
+        } else {
+            base_name
+        };
+        let fname = format!("{safe_base}_context.md");
+        let out_path = pack_dir.join(format!("{conv_id}_{idx}_{fname}"));
+        let (count, _bytes, _trunc) = pack_dir_to_markdown(dir, &out_path, 4 * 1024 * 1024)?;
+        if count == 0 {
+            anyhow::bail!(
+                "attach_dirs directory contained no packable text/source files: {}",
+                dir.display()
+            );
+        }
+        specs.push(AttachmentSpec {
+            kind: AttachmentKind::File,
+            path: Some(out_path),
+            drive_url: None,
+            filename: Some(fname),
+            mime_type: Some("text/markdown".to_string()),
+        });
+    }
+    Ok(specs)
 }
