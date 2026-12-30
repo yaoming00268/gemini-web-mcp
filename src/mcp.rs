@@ -123,8 +123,8 @@ pub fn tool_definitions() -> Value {
                 },
                 "strict_attachments": {
                     "type": "boolean",
-                    "default": false,
-                    "description": "If true, fail the subtask before submitting if any attachment fails to upload/paste."
+                    "default": true,
+                    "description": "Fail the subtask before submitting if any attachment fails to upload/paste (default: true; pass false for best-effort)."
                 },
                 "depends_on": { "type": "array", "items": { "type": "string" } },
                 "inject_upstream_outputs": { "type": "boolean", "default": false },
@@ -184,7 +184,7 @@ pub fn tool_definitions() -> Value {
                                 }
                             },
                             "attach_dirs": { "type": "array", "items": { "type": "string" } },
-                            "strict_attachments": { "type": "boolean", "default": false },
+                            "strict_attachments": { "type": "boolean", "default": true },
                             "depends_on": { "type": "array", "items": { "type": "string" } },
                             "inject_upstream_outputs": { "type": "boolean" },
                             "upstream_mode": { "type": "string", "enum": ["summary", "attach_artifact", "drive_link"], "default": "summary" },
@@ -272,7 +272,7 @@ pub fn tool_definitions() -> Value {
                     }
                 },
                 "attach_dirs": { "type": "array", "items": { "type": "string" } },
-                "strict_attachments": { "type": "boolean", "default": false },
+                "strict_attachments": { "type": "boolean", "default": true },
                 "wait": { "type": "boolean", "default": false },
                 "wait_timeout_secs": { "type": "integer", "minimum": 1 }
             },
@@ -1091,13 +1091,24 @@ pub fn dispatch_tool_call(
                 }
             }
             let drive_status = DriveCollector::new(cfg.drive.clone()).probe_status();
+            let drive_auth_note = if !drive_status.authenticated {
+                let base = drive_status
+                    .auth_note
+                    .as_deref()
+                    .unwrap_or("gdrive CLI not authenticated");
+                Some(format!(
+                    "{base}. Explicit Drive/Docs URLs returned in replies still auto-collect via the logged-in WebView2 session without gdrive auth login; run `gdrive auth login` (or set GCLI_ACCESS_TOKEN) only for gemini_drive_list / tag-based search."
+                ))
+            } else {
+                drive_status.auth_note
+            };
             return Ok(json!({
                 "daemon_running": false,
                 "message": "GUI daemon is not running yet. Pass autostart=true (default in MCP) or launch `gemini-web-mcp daemon` / `gui`.",
                 "drive_available": drive_status.installed && drive_status.authenticated,
                 "drive_cli_installed": drive_status.installed,
                 "drive_cli_authenticated": drive_status.authenticated,
-                "drive_auth_note": drive_status.auth_note,
+                "drive_auth_note": drive_auth_note,
                 "webview2_drive_fallback": true,
                 "drive_version": drive_status.version,
                 "data_dir": cfg.data_dir

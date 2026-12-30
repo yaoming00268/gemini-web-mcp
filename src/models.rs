@@ -23,7 +23,7 @@ pub enum TaskMode {
 impl TaskMode {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
-            "default" | "auto" | "" => Self::Default,
+            "default" | "auto" | "chat" | "chat_mode" | "normal" | "standard" | "对话" | "对话模式" | "聊天" | "" => Self::Default,
             "fast" | "quick" => Self::Fast,
             "flash" => Self::Flash,
             "thinking" | "reasoning" | "think" => Self::Thinking,
@@ -190,6 +190,8 @@ pub fn model_candidate_labels(raw: &str) -> Vec<String> {
             "深度思考",
             "氦",
             "氖",
+            "Helium",
+            "Neon",
         ]
         .into_iter()
         .map(String::from)
@@ -569,9 +571,9 @@ pub struct SubtaskSpec {
     /// Optional local directories automatically packed into Markdown context attachments via `pack_dir_to_markdown`.
     #[serde(default)]
     pub attach_dirs: Vec<PathBuf>,
-    /// If true, fail the subtask before submitting if any requested attachment fails to attach.
+    /// If true (default), fail the subtask before submitting if any requested attachment fails to attach.
     #[serde(default)]
-    pub strict_attachments: bool,
+    pub strict_attachments: Option<bool>,
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]

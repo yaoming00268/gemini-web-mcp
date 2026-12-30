@@ -866,7 +866,11 @@ impl AppStore {
             drive_available,
             drive_cli_installed: g.drive_cli_installed,
             drive_cli_authenticated: g.drive_cli_authenticated,
-            drive_auth_note: g.drive_auth_note.clone(),
+            drive_auth_note: enrich_drive_auth_note(
+                g.drive_auth_note.clone(),
+                g.drive_cli_authenticated,
+                webview2_fallback,
+            ),
             webview2_drive_fallback: webview2_fallback,
             drive_version: g.drive_version.clone(),
             open_tabs: g.open_tabs,
@@ -917,7 +921,11 @@ impl AppStore {
             drive_available,
             drive_cli_installed: g.drive_cli_installed,
             drive_cli_authenticated: g.drive_cli_authenticated,
-            drive_auth_note: g.drive_auth_note.clone(),
+            drive_auth_note: enrich_drive_auth_note(
+                g.drive_auth_note.clone(),
+                g.drive_cli_authenticated,
+                webview2_fallback,
+            ),
             webview2_drive_fallback: webview2_fallback,
             drive_version: g.drive_version.clone(),
             open_tabs: g.open_tabs,
@@ -944,6 +952,23 @@ fn truncate_with_marker(s: &str, max_chars: usize, marker: &str) -> String {
 }
 
 /// Strip YAML frontmatter written by `write_artifact_turn` (`---\n...\n---\n\n`) and return the body.
+fn enrich_drive_auth_note(
+    note: Option<String>,
+    authenticated: bool,
+    webview2_fallback: bool,
+) -> Option<String> {
+    if !authenticated && webview2_fallback {
+        let base = note
+            .as_deref()
+            .unwrap_or("gdrive CLI not authenticated");
+        Some(format!(
+            "{base}. Explicit Drive/Docs URLs returned in replies still auto-collect via the logged-in WebView2 session; run `gdrive auth login` (or set GCLI_ACCESS_TOKEN) only for gemini_drive_list / tag-based search."
+        ))
+    } else {
+        note
+    }
+}
+
 fn read_artifact_body(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let body = if let Some(rest) = raw.strip_prefix("---\n") {

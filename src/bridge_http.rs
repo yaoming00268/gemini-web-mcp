@@ -784,7 +784,7 @@ impl BridgeHttpServer {
                     Some(v) => serde_json::from_value(v.clone())
                         .context("invalid attach_dirs array")?,
                 };
-                let strict_attachments = parse_optional_bool(body, "strict_attachments")?.unwrap_or(false);
+                let strict_attachments = parse_optional_bool(body, "strict_attachments")?.unwrap_or(true);
                 // Suppress missing-attachment warning when continuing a conversation that already has
                 // attachments or prior turn context.
                 let conv_has_context = store.get_conversation(cid).is_some_and(|c| {

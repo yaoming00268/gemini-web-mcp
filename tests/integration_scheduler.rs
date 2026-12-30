@@ -34,7 +34,7 @@ fn spec(id: &str, prompt: &str, keep: bool, deps: Vec<&str>) -> SubtaskSpec {
         expected_output_format: None,
         attachments: Vec::new(),
         attach_dirs: Vec::new(),
-        strict_attachments: false,
+        strict_attachments: None,
         depends_on: deps.into_iter().map(String::from).collect(),
         priority: 0,
         timeout_secs: Some(20),
@@ -533,7 +533,7 @@ fn cancel_retry_strict_attachments_attach_dirs_and_upstream_modes() {
 
     // 1. strict_attachments=true fails before submit when file is missing.
     let mut s_strict = spec("strict_fail", "analyze missing file", true, vec![]);
-    s_strict.strict_attachments = true;
+    s_strict.strict_attachments = Some(true);
     s_strict.attachments.push(gemini_web_mcp::models::AttachmentSpec {
         kind: gemini_web_mcp::models::AttachmentKind::File,
         path: Some(dir.join("does_not_exist.rs")),
@@ -853,6 +853,108 @@ fn propagate_failed_deps_and_remove_local_persist_before_notify() {
     std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(store.remove_local_conversation(&b.conv_id).unwrap());
     assert!(waiter2.join().unwrap(), "removed record must already be absent in persisted state.json");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn strict_default_ten_file_limit_method_reporting_and_remote_cleanup_on_cancel() {
+    let cfg = temp_cfg();
+    let dir = cfg.data_dir.clone();
+    let store = AppStore::new(cfg, "mock").unwrap();
+    let mock = MockBrowserDriver::new();
+    let sched = Scheduler::new(store.clone(), Arc::new(mock.clone()));
+
+    // 1. Default strict_attachments is true when omitted (None) and local failure reports local_preflight.
+    let mut s_def_strict = spec("def_strict", "missing attachment default strict", false, vec![]);
+    s_def_strict.strict_attachments = None;
+    s_def_strict.attachments.push(gemini_web_mcp::models::AttachmentSpec {
+        kind: gemini_web_mcp::models::AttachmentKind::File,
+        path: Some(dir.join("absent_file.txt")),
+        drive_url: None,
+        filename: None,
+        mime_type: None,
+    });
+    let r_def = sched.enqueue_subtask(s_def_strict).unwrap();
+    assert!(r_def.strict_attachments, "strict_attachments must default to true");
+
+    // 2. Explicit strict_attachments=Some(false) allows proceeding best-effort.
+    let mut s_lax = spec("lax_att", "missing attachment explicit false", true, vec![]);
+    s_lax.strict_attachments = Some(false);
+    s_lax.attachments.push(gemini_web_mcp::models::AttachmentSpec {
+        kind: gemini_web_mcp::models::AttachmentKind::File,
+        path: Some(dir.join("absent_file_2.txt")),
+        drive_url: None,
+        filename: None,
+        mime_type: None,
+    });
+    let r_lax = sched.enqueue_subtask(s_lax).unwrap();
+    assert!(!r_lax.strict_attachments);
+
+    // 3. 12 UTF-8 text attachments get auto-bundled to <= 10 attachments.
+    let mut s_txt12 = spec("txt12", "bundle overflow text files", true, vec![]);
+    for i in 0..12 {
+        let p = dir.join(format!("code_{i}.txt"));
+        fs::write(&p, format!("line from file {i}\n")).unwrap();
+        s_txt12.attachments.push(gemini_web_mcp::models::AttachmentSpec {
+            kind: gemini_web_mcp::models::AttachmentKind::File,
+            path: Some(p),
+            drive_url: None,
+            filename: None,
+            mime_type: Some("text/plain".into()),
+        });
+    }
+    let r_txt12 = sched.enqueue_subtask(s_txt12).unwrap();
+
+    // 4. 11 image attachments exceed hard 10-file limit and fail fast before submit.
+    let mut s_img11 = spec("img11", "too many images", false, vec![]);
+    for i in 0..11 {
+        let p = dir.join(format!("pic_{i}.png"));
+        fs::write(&p, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        s_img11.attachments.push(gemini_web_mcp::models::AttachmentSpec {
+            kind: gemini_web_mcp::models::AttachmentKind::Image,
+            path: Some(p),
+            drive_url: None,
+            filename: None,
+            mime_type: Some("image/png".into()),
+        });
+    }
+    let r_img11 = sched.enqueue_subtask(s_img11).unwrap();
+
+    // 5. Cancelling a conversation with remote_chat_id + auto_delete=true attempts remote delete.
+    let mut s_rem = spec("rem_cancel", "cancel remote chat", false, vec!["never_done"]);
+    s_rem.auto_delete_on_collect = Some(true);
+    let r_rem = sched.enqueue_subtask(s_rem).unwrap();
+    store
+        .update_conversation(&r_rem.conv_id, |c| {
+            c.remote_chat_id = Some("rem12345678".into());
+            c.state = ConversationState::WaitingResponse;
+        })
+        .unwrap();
+    let cancelled = sched.cancel_conversation(&r_rem.conv_id).unwrap();
+    assert_eq!(cancelled.state, ConversationState::Cancelled);
+    assert!(cancelled.deleted_remote, "cancelled auto-delete chat should be deleted remotely");
+    assert!(mock.deleted_remote_ids().contains(&"rem12345678".to_string()));
+
+    sched.start();
+
+    let def_done = sched.wait_for_conversation(&r_def.conv_id, 5).unwrap();
+    assert_eq!(def_done.state, ConversationState::Failed);
+    assert_eq!(def_done.attachment_results[0].method, "local_preflight");
+
+    let lax_done = sched.wait_for_conversation(&r_lax.conv_id, 5).unwrap();
+    assert_eq!(lax_done.state, ConversationState::KeptActive);
+    assert!(!lax_done.attachment_results[0].ok);
+    assert_eq!(lax_done.attachment_results[0].method, "local_preflight");
+
+    let txt12_done = sched.wait_for_conversation(&r_txt12.conv_id, 5).unwrap();
+    assert_eq!(txt12_done.state, ConversationState::KeptActive);
+    assert_eq!(txt12_done.attachment_results.len(), 10, "overflow text files must bundle to 10");
+    assert!(txt12_done.attachment_results.iter().all(|a| a.ok));
+
+    let img11_done = sched.wait_for_conversation(&r_img11.conv_id, 5).unwrap();
+    assert_eq!(img11_done.state, ConversationState::Failed);
+    assert!(img11_done.error.as_deref().unwrap_or("").contains("at most 10"));
 
     let _ = fs::remove_dir_all(dir);
 }

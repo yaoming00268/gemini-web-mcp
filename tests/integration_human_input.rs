@@ -806,7 +806,7 @@ fn encode_base64_mime_and_attach_js_tiers() {
     let paste_js = js_attach_file(&ov, "pic.png", "image/png", &enc, "paste");
     let drop_js = js_attach_file(&ov, "doc.txt", "text/plain", &enc, "drop");
     let inp_js = js_attach_file(&ov, "doc.txt", "text/plain", &enc, "file_input");
-    let cnt_js = js_count_attachments(&ov);
+    let cnt_js = js_count_attachments(&ov, Some("doc.txt"));
 
     let harness = format!(
         r#"
@@ -1171,7 +1171,7 @@ fn health_summary_separates_historical_challenge_from_active_fallback_and_syncs_
             expected_output_format: None,
             attachments: vec![],
             attach_dirs: vec![],
-            strict_attachments: false,
+            strict_attachments: Some(false),
             depends_on: vec![],
             priority: 0,
             timeout_secs: Some(60),
@@ -1436,10 +1436,49 @@ fn bridge_js_hidden_tab_fallbacks_and_shadow_dom_stop_detection() {
     let fill_js = js_fill_add_web_mcp_form("https://mcp.example.com", Some("Test"), None, Some("nonce-abc"));
     assert!(!fill_js.contains("super-secret"));
     assert!(fill_js.contains("__gwmMcpSecretMatched"));
-    assert!(js_pick_model_option("neon").contains("queryAllDeep"));
-    assert!(js_pick_model_option("neon").contains("isNotHidden"));
+    assert!(js_pick_model_option("neon", true).contains("queryAllDeep"));
+    assert!(js_pick_model_option("neon", false).contains("isNotHidden"));
     assert!(js_pick_open_menu_mode(&gemini_web_mcp::models::TaskMode::Agent).contains("queryAllDeep"));
     assert!(js_pick_open_menu_mode(&gemini_web_mcp::models::TaskMode::Agent).contains("isNotHidden"));
+}
+
+#[test]
+fn chat_mode_alias_model_picker_and_canvas_poll_js() {
+    use gemini_web_mcp::bridge_js::{
+        js_count_attachments, js_open_model_picker, js_pick_model_option, js_poll_response,
+        js_submit,
+    };
+    use gemini_web_mcp::config::SelectorOverrides;
+    use gemini_web_mcp::models::TaskMode;
+
+    assert_eq!(TaskMode::parse("chat"), TaskMode::Default);
+    assert_eq!(TaskMode::parse("chat_mode"), TaskMode::Default);
+    assert_eq!(TaskMode::parse("对话"), TaskMode::Default);
+    assert_eq!(TaskMode::parse("聊天"), TaskMode::Default);
+
+    let ov = SelectorOverrides::default();
+    let picker = js_open_model_picker(&ov, "highest");
+    assert!(picker.contains("Neon 高"));
+    assert!(picker.contains("Helium 高"));
+    assert!(picker.contains("curLower === 'neon'"));
+
+    let pick_no_close = js_pick_model_option("neon", false);
+    assert!(pick_no_close.contains("const closeOnMiss = false;"));
+    assert!(pick_no_close.contains("available_count"));
+
+    let cnt = js_count_attachments(&ov, Some("shot.png"));
+    assert!(cnt.contains("matched_filename"));
+    assert!(cnt.contains("upload_error"));
+    assert!(cnt.contains("hasMatchedAncestor"));
+
+    let sub = js_submit(&ov);
+    assert!(sub.contains("send_disabled"));
+
+    let poll = js_poll_response(&ov);
+    assert!(poll.contains("extractCanvasArtifacts"));
+    assert!(poll.contains("immersive-editor"));
+    assert!(poll.contains(".cm-content"));
+    assert!(poll.contains("hasRichContent"));
 }
 
 #[test]

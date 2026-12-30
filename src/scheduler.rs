@@ -19,6 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Gemini Web enforces a hard limit of 10 uploaded file/image attachments per turn.
+pub const MAX_ATTACHMENTS_PER_TURN: usize = 10;
+
 #[derive(Clone)]
 pub struct Scheduler {
     store: AppStore,
@@ -226,7 +229,7 @@ impl Scheduler {
             depends_on: spec.depends_on,
             inject_upstream_outputs: spec.inject_upstream_outputs,
             upstream_mode: spec.upstream_mode,
-            strict_attachments: spec.strict_attachments,
+            strict_attachments: spec.strict_attachments.unwrap_or(true),
             priority: spec.priority,
             timeout_secs: spec.timeout_secs.unwrap_or(cfg.default_timeout_secs).max(15),
             gemini_url: cfg.gemini_base_url.clone(),
@@ -422,18 +425,58 @@ impl Scheduler {
 
     /// Cancel an active, queued, or waiting conversation immediately and release its browser tab.
     pub fn cancel_conversation(&self, conv_id: &str) -> Result<ConversationRecord> {
-        let (updated, did_cancel) = self.store.atomic_conversation_op(conv_id, |c, _live, _cfg| {
-            if c.state.is_terminal() {
-                return Ok((c.clone(), false));
-            }
-            self.cancel_worker_token(conv_id);
-            c.state = ConversationState::Cancelled;
-            c.pending_followup = None;
-            c.error = Some("cancelled by agent".to_string());
-            c.completed_at = Some(Utc::now());
-            Ok((c.clone(), true))
-        })?;
+        let (updated, did_cancel, cleanup_remote_id) =
+            self.store.atomic_conversation_op(conv_id, |c, _live, _cfg| {
+                if c.state.is_terminal() {
+                    return Ok((c.clone(), false, None));
+                }
+                self.cancel_worker_token(conv_id);
+                c.state = ConversationState::Cancelled;
+                c.pending_followup = None;
+                c.error = Some("cancelled by agent".to_string());
+                c.completed_at = Some(Utc::now());
+                let rid = if !c.keep_context && c.auto_delete_on_collect && !c.deleted_remote {
+                    c.remote_chat_id.clone()
+                } else {
+                    None
+                };
+                Ok((c.clone(), true, rid))
+            })?;
         if did_cancel {
+            let mut final_rec = updated;
+            if let Some(rid) = cleanup_remote_id {
+                match self.driver.delete_remote_chat(conv_id, &rid) {
+                    Ok(()) => {
+                        if let Ok(Some(r)) = self.store.update_conversation(conv_id, |c| {
+                            c.deleted_remote = true;
+                            c.delete_error = None;
+                            c.clone()
+                        }) {
+                            final_rec = r;
+                        }
+                        self.store.log(
+                            "info",
+                            "cleanup",
+                            Some(conv_id),
+                            format!("Auto-deleted cancelled remote chat {rid}"),
+                        );
+                    }
+                    Err(e) => {
+                        if let Ok(Some(r)) = self.store.update_conversation(conv_id, |c| {
+                            c.delete_error = Some(e.to_string());
+                            c.clone()
+                        }) {
+                            final_rec = r;
+                        }
+                        self.store.log(
+                            "warn",
+                            "cleanup",
+                            Some(conv_id),
+                            format!("Failed to auto-delete cancelled remote chat {rid}: {e}"),
+                        );
+                    }
+                }
+            }
             let _ = self.driver.close_tab(conv_id);
             let _ = self.store.propagate_failed_deps();
             self.store.log(
@@ -443,6 +486,7 @@ impl Scheduler {
                 "Cancelled conversation and released browser tab slot",
             );
             self.tick();
+            return Ok(final_rec);
         }
         Ok(updated)
     }
@@ -1111,6 +1155,19 @@ impl Scheduler {
         };
 
         // 4.5 Deliver file / image / Google Drive attachments before typing prompt text.
+        // Enforce Gemini Web's 10-file upload limit per turn (auto-bundle excess UTF-8 text files first).
+        let turn_attachments = match prepare_attachments_within_limit(
+            conv_id,
+            &cfg.data_dir,
+            turn_attachments,
+            &self.store,
+        ) {
+            Ok(atts) => atts,
+            Err(limit_err) => {
+                self.mark_crash_or_fail(conv_id, limit_err, false);
+                return;
+            }
+        };
         let mut attachment_results: Vec<crate::models::AttachmentResult> = Vec::new();
         if !turn_attachments.is_empty() {
             let mut drive_links_to_append: Vec<String> = Vec::new();
@@ -1464,8 +1521,18 @@ impl Scheduler {
                         last_drive_links = poll.drive_links.clone();
                     }
                     last_change = Instant::now();
-                } else if !poll.generating && last_change.elapsed() >= stable_needed {
-                    break;
+                } else if !poll.generating {
+                    let trimmed = last_text.trim();
+                    let looks_mid_sentence = trimmed.chars().count() < 24
+                        || trimmed.ends_with([',', '，', ':', '：', '、', ';', '；', '—']);
+                    let effective_stable = if self.driver.real_delays() && looks_mid_sentence {
+                        stable_needed.max(Duration::from_millis(8000))
+                    } else {
+                        stable_needed
+                    };
+                    if last_change.elapsed() >= effective_stable {
+                        break;
+                    }
                 }
             }
             if Instant::now() >= deadline {
@@ -1491,9 +1558,10 @@ impl Scheduler {
 
         // Guard against harvesting Gemini Web error stubs as successful outputs and auto-deleting them.
         if is_gemini_transient_error_response(&last_text) {
-            self.mark_crash_or_fail(
+            self.mark_crash_or_fail_opt(
                 conv_id,
                 format!("Gemini Web returned an error response instead of output: {}", last_text.trim()),
+                false,
                 false,
             );
             return;
@@ -1849,7 +1917,7 @@ impl Scheduler {
                 let Some(ref path) = att.path else {
                     return AttachmentResult {
                         label: "local".to_string(),
-                        method: "clipboard_paste".to_string(),
+                        method: "local_preflight".to_string(),
                         ok: false,
                         size_bytes: 0,
                         error: Some("missing local file path".to_string()),
@@ -1866,7 +1934,7 @@ impl Scheduler {
                     Err(e) => {
                         return AttachmentResult {
                             label,
-                            method: "clipboard_paste".to_string(),
+                            method: "local_preflight".to_string(),
                             ok: false,
                             size_bytes: 0,
                             error: Some(format!("failed to read '{}': {e}", path.display())),
@@ -1876,7 +1944,7 @@ impl Scheduler {
                 if bytes.len() > MAX_ATTACHMENT_BYTES {
                     return AttachmentResult {
                         label,
-                        method: "clipboard_paste".to_string(),
+                        method: "local_preflight".to_string(),
                         ok: false,
                         size_bytes: bytes.len(),
                         error: Some("file exceeds 16 MB inline paste limit".to_string()),
@@ -1897,7 +1965,7 @@ impl Scheduler {
                     },
                     Err(e) => AttachmentResult {
                         label,
-                        method: "clipboard_paste".to_string(),
+                        method: "paste->drop->file_input".to_string(),
                         ok: false,
                         size_bytes: bytes.len(),
                         error: Some(e.to_string()),
@@ -1908,17 +1976,23 @@ impl Scheduler {
     }
 
     fn mark_crash_or_fail(&self, conv_id: &str, err: String, allow_retry: bool) {
-        // CRITICAL: Close the broken browser tab FIRST before transitioning state to `Queued`,
-        // otherwise the scheduler can re-launch `conv_id` on a fresh tab and this call would
-        // destroy the newly opened tab ("poll failed: tab not found").
-        let _ = self.driver.close_tab(conv_id);
+        self.mark_crash_or_fail_opt(conv_id, err, allow_retry, true);
+    }
+
+    fn mark_crash_or_fail_opt(
+        &self,
+        conv_id: &str,
+        err: String,
+        allow_retry: bool,
+        cleanup_remote: bool,
+    ) {
         let max_retries = self.store.config().max_crash_retries;
-        let should_retry = self
+        let (should_retry, cleanup_remote_id) = self
             .store
             .update_conversation(conv_id, |c| {
                 // Do not overwrite an explicit Cancelled/Deleted state set concurrently.
                 if matches!(c.state, ConversationState::Cancelled | ConversationState::Deleted) {
-                    return false;
+                    return (false, None);
                 }
                 c.crash_count += 1;
                 c.error = Some(err.clone());
@@ -1928,17 +2002,66 @@ impl Scheduler {
                         || (c.latest_response.is_empty() && c.remote_chat_id.is_none()));
                 if can_retry {
                     c.retry_count += 1;
-                    c.state = ConversationState::Queued;
-                    true
+                    // Reserve in Launching while closing the broken tab so the scheduler
+                    // cannot re-launch `conv_id` before close_tab finishes.
+                    c.state = ConversationState::Launching;
+                    (true, None)
                 } else {
                     c.state = ConversationState::Failed;
                     c.completed_at = Some(Utc::now());
-                    false
+                    let rid = if cleanup_remote
+                        && !c.keep_context
+                        && c.auto_delete_on_collect
+                        && !c.deleted_remote
+                    {
+                        c.remote_chat_id.clone()
+                    } else {
+                        None
+                    };
+                    (false, rid)
                 }
             })
             .ok()
             .flatten()
-            .unwrap_or(false);
+            .unwrap_or((false, None));
+
+        if should_retry {
+            let _ = self.driver.close_tab(conv_id);
+            let _ = self.store.update_conversation(conv_id, |c| {
+                if c.state == ConversationState::Launching {
+                    c.state = ConversationState::Queued;
+                }
+            });
+        } else {
+            if let Some(rid) = cleanup_remote_id {
+                match self.driver.delete_remote_chat(conv_id, &rid) {
+                    Ok(()) => {
+                        let _ = self.store.update_conversation(conv_id, |c| {
+                            c.deleted_remote = true;
+                            c.delete_error = None;
+                        });
+                        self.store.log(
+                            "info",
+                            "cleanup",
+                            Some(conv_id),
+                            format!("Auto-deleted failed remote chat {rid}"),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = self.store.update_conversation(conv_id, |c| {
+                            c.delete_error = Some(e.to_string());
+                        });
+                        self.store.log(
+                            "warn",
+                            "cleanup",
+                            Some(conv_id),
+                            format!("Failed to auto-delete failed remote chat {rid}: {e}"),
+                        );
+                    }
+                }
+            }
+            let _ = self.driver.close_tab(conv_id);
+        }
         self.store.log(
             if should_retry { "warn" } else { "error" },
             "watchdog",
@@ -1950,6 +2073,158 @@ impl Scheduler {
             },
         );
     }
+}
+
+/// Enforce Gemini Web's 10-file upload limit per turn.
+/// Excess UTF-8 text/code local files are automatically bundled into a single Markdown file;
+/// if uploaded files still exceed 10 (e.g. >10 images/binaries), fail fast before uploading.
+fn prepare_attachments_within_limit(
+    conv_id: &str,
+    data_dir: &Path,
+    attachments: Vec<AttachmentSpec>,
+    store: &AppStore,
+) -> std::result::Result<Vec<AttachmentSpec>, String> {
+    use crate::drive::{infer_mime_type, MAX_ATTACHMENT_BYTES};
+
+    let is_upload = |a: &AttachmentSpec| -> bool {
+        !matches!(a.kind, AttachmentKind::DriveLink)
+    };
+    let upload_count = attachments.iter().filter(|a| is_upload(a)).count();
+    if upload_count <= MAX_ATTACHMENTS_PER_TURN {
+        return Ok(attachments);
+    }
+
+    let is_text_bundle_candidate = |a: &AttachmentSpec| -> bool {
+        if !matches!(a.kind, AttachmentKind::File | AttachmentKind::Auto) {
+            return false;
+        }
+        let Some(ref p) = a.path else {
+            return false;
+        };
+        let label = a
+            .filename
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let mime = a
+            .mime_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_mime_type(&label));
+        if mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime == "application/pdf"
+            || mime == "application/zip"
+            || mime == "application/octet-stream"
+        {
+            return false;
+        }
+        p.is_file()
+    };
+
+    // Keep DriveLinks, images/binaries, and non-candidates untouched.
+    let mut keep = Vec::new();
+    let mut text_candidates = Vec::new();
+    for att in attachments {
+        if is_text_bundle_candidate(&att) {
+            text_candidates.push(att);
+        } else {
+            keep.push(att);
+        }
+    }
+
+    let non_text_uploads = keep.iter().filter(|a| is_upload(a)).count();
+    if non_text_uploads >= MAX_ATTACHMENTS_PER_TURN {
+        return Err(format!(
+            "Gemini Web supports at most {MAX_ATTACHMENTS_PER_TURN} file/image attachments per turn (got {upload_count}); reduce attachments or split across subtasks/follow-ups"
+        ));
+    }
+
+    let allowed_individual_text = (MAX_ATTACHMENTS_PER_TURN - non_text_uploads).saturating_sub(1);
+    let mut kept_text = Vec::new();
+    let mut to_bundle = Vec::new();
+    for (i, att) in text_candidates.into_iter().enumerate() {
+        if i < allowed_individual_text {
+            kept_text.push(att);
+        } else {
+            to_bundle.push(att);
+        }
+    }
+
+    if to_bundle.is_empty() {
+        keep.extend(kept_text);
+        return Ok(keep);
+    }
+
+    let mut md = String::from("# Bundled Overflow Attachments\n\n");
+    let mut bundled_names = Vec::new();
+    let mut unbundleable = Vec::new();
+    for att in to_bundle {
+        let Some(ref p) = att.path else {
+            unbundleable.push(att);
+            continue;
+        };
+        let label = att
+            .filename
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "file.txt".to_string());
+        match std::fs::read(p) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    md.push_str(&format!("## {label}\n\n```{ext}\n{text}\n```\n\n"));
+                    bundled_names.push(label);
+                }
+                Err(_) => unbundleable.push(att),
+            },
+            Err(_) => unbundleable.push(att),
+        }
+    }
+
+    keep.extend(kept_text);
+    keep.extend(unbundleable);
+    if !bundled_names.is_empty() {
+        if md.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "Gemini Web supports at most {MAX_ATTACHMENTS_PER_TURN} file/image attachments per turn (got {upload_count}), and bundled text overflow exceeded 16 MB"
+            ));
+        }
+        let bundle_dir = ensure_artifact_subdir(data_dir);
+        let bundle_path = bundle_dir.join(format!("_gwm_bundled_overflow_{conv_id}.md"));
+        if let Err(e) = std::fs::write(&bundle_path, md.as_bytes()) {
+            return Err(format!("failed to write bundled overflow attachments: {e}"));
+        }
+        store.log(
+            "info",
+            "attach",
+            Some(conv_id),
+            format!(
+                "Bundled {} overflow text/code files into '{}' to stay within Gemini Web's {MAX_ATTACHMENTS_PER_TURN}-attachment limit",
+                bundled_names.len(),
+                bundle_path.file_name().and_then(|n| n.to_str()).unwrap_or("_gwm_bundled_overflow.md")
+            ),
+        );
+        keep.push(AttachmentSpec {
+            kind: AttachmentKind::File,
+            path: Some(bundle_path),
+            drive_url: None,
+            filename: Some(format!("_gwm_bundled_overflow_{conv_id}.md")),
+            mime_type: Some("text/markdown".to_string()),
+        });
+    }
+
+    let final_uploads = keep.iter().filter(|a| is_upload(a)).count();
+    if final_uploads > MAX_ATTACHMENTS_PER_TURN {
+        return Err(format!(
+            "Gemini Web supports at most {MAX_ATTACHMENTS_PER_TURN} file/image attachments per turn (got {final_uploads}); reduce attachments or split across subtasks/follow-ups"
+        ));
+    }
+    Ok(keep)
 }
 
 /// Normalize Quill/contenteditable whitespace differences (e.g. `\r\n`, collapsed empty `<p><br></p>`)

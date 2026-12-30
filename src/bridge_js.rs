@@ -103,21 +103,46 @@ function readComposerText(el) {
   if (!el) return '';
   return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? (el.value || '') : (el.innerText || el.textContent || '');
 }
+function clickMouse(el) {
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (_) {}
+  try { el.focus && el.focus(); } catch (_) {}
+  try {
+    el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, pointerType: 'mouse' }));
+    el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, pointerType: 'mouse' }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 }));
+    el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, pointerType: 'mouse' }));
+    el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 }));
+  } catch (_) {}
+  el.click();
+}
 function findSendBtn() {
   const sels = [
     ...OV.send,
     'button.send-button',
+    'button.submit-button',
     'button[aria-label*="Send" i]',
     'button[aria-label*="发送"]',
     'button[aria-label*="Submit" i]',
     'button[aria-label*="提交"]',
-    'button[data-test-id*="send" i]'
+    'button[aria-label*="Run" i]',
+    'button[aria-label*="Start" i]',
+    'button[aria-label*="开始"]',
+    'button[aria-label*="运行"]',
+    'button[aria-label*="执行"]',
+    'button[data-test-id*="send" i]',
+    'button[data-test-id*="submit" i]'
   ];
   function isNonSendAction(el) {
-    if (!el || el.closest('model-response, user-query, nav, aside, bard-sidenav, a[href*="/app/"], [data-test-id*="conversation"]')) return true;
+    if (!el || el.closest('model-response, user-query, nav, aside, bard-sidenav, header, a[href*="/app/"], [data-test-id*="conversation"]')) return true;
     const lbl = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim().toLowerCase();
     return lbl.includes('feedback') || lbl.includes('反馈')
-      || lbl.includes('send to ') || lbl.includes('发送到') || lbl.includes('发送至');
+      || lbl.includes('send to ') || lbl.includes('发送到') || lbl.includes('发送至')
+      || lbl.includes('start new') || lbl.includes('开始新') || lbl.includes('new chat');
   }
   for (const sel of sels) {
     try {
@@ -130,8 +155,14 @@ function findSendBtn() {
   const btns = queryAllDeep('button');
   for (const b of btns) {
     if (!isVisible(b) || isNonSendAction(b)) continue;
-    const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
-    if (label.includes('send') || label.includes('发送')) return { el: b, selector: 'text-fallback:send' };
+    const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+    if (
+      label.includes('send') || label.includes('发送')
+      || label.includes('submit') || label.includes('提交')
+      || /^(?:run|start|开始|运行|执行)$/.test(label)
+    ) {
+      return { el: b, selector: 'text-fallback:send' };
+    }
   }
   // Hidden WebView2 tab fallback (put_IsVisible(false) may report zero rect / paused opacity).
   for (const sel of sels) {
@@ -233,7 +264,11 @@ function findStopBtn() {
     ...OV.stop,
     'button.stop-button',
     'button[data-test-id*="stop" i]',
+    'button[aria-label*="Stop generating" i]',
+    'button[aria-label*="Stop task" i]',
     'button[aria-label*="Stop" i]',
+    'button[aria-label*="停止生成"]',
+    'button[aria-label*="停止任务"]',
     'button[aria-label*="停止"]',
     'button[aria-label*="Cancel" i]',
     'button[mattooltip*="Stop" i]',
@@ -315,22 +350,38 @@ function findResponses() {
     '[data-message-author-role="model"]',
     'response-container .markdown',
     'message-content .markdown',
-    '.model-response-text'
+    '.model-response-text',
+    'model-response structured-content-container',
+    'model-response response-container',
+    'model-response',
+    'response-container',
+    '[data-test-id*="model-response" i]',
+    '[data-test-id*="task-response" i]',
+    '[data-test-id*="agent-response" i]'
   ];
+  const hasRichContent = n => {
+    if (!n) return false;
+    if (((n.innerText || n.textContent || '').trim().length) > 0) return true;
+    try {
+      return !!(n.querySelector && n.querySelector('code-block, pre, code, .cm-content, [data-test-id*="artifact" i], immersive-entry-chip'));
+    } catch (_) {
+      return false;
+    }
+  };
   for (const sel of sels) {
     try {
       const all = queryAllDeep(sel);
-      const vis = all.filter(isVisible);
+      const vis = all.filter(n => isVisible(n) && hasRichContent(n));
       if (vis.length > 0) return { nodes: vis, selector: sel };
       // Background/hidden WebView2 tabs may pause opacity/layout transitions while DOM text is populated.
-      const nonEmpty = all.filter(n => isNotHidden(n) && ((n.innerText || n.textContent || '').trim().length > 0));
+      const nonEmpty = all.filter(n => isNotHidden(n) && hasRichContent(n));
       if (nonEmpty.length > 0) return { nodes: nonEmpty, selector: sel + ':hidden-tab' };
     } catch (_) {}
   }
   return { nodes: [], selector: null };
 }
 function extractRemoteId(url) {
-  const m = String(url || '').match(/\/(?:app|agent|tasks?)\/([a-zA-Z0-9_-]{6,})(?:[/?#]|$)/);
+  const m = String(url || '').match(/\/(?:app|agent|tasks?|gem|canvas)\/([a-zA-Z0-9_-]{6,})(?:[/?#]|$)/);
   return m ? m[1] : null;
 }
 function escapeRegex(s) {
@@ -490,6 +541,28 @@ pub fn js_switch_mode(overrides: &SelectorOverrides, mode: &TaskMode) -> String 
   const modeKey = {mode_key};
   const labels = {candidates};
   if (modeKey === 'default' || labels.length === 0) {{
+    const inp = findInput();
+    const ph = inp ? String(inp.el.getAttribute('data-placeholder') || inp.el.getAttribute('placeholder') || '') : '';
+    const inTaskPh = ph.includes('描述任务') || /describe\s+(your\s+|the\s+)?task/i.test(ph);
+    const allToggles = queryAllDeep('mat-button-toggle button, mat-button-toggle, gem-segmented-button button, [role="tab"], [role="radio"], button')
+      .filter(el => isNotHidden(el) && !el.closest('nav, aside, bard-sidenav, model-response, user-query, [data-test-id*="conversation"], a[href*="/app/"], a[href*="/agent"]'));
+    const taskTogglePressed = allToggles.some(el => {{
+      const t = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const pressed = el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-checked') === 'true';
+      return pressed && (t === '任务' || t === '任务模式' || t === 'task' || t === 'tasks');
+    }});
+    if (inTaskPh || taskTogglePressed) {{
+      const chatLabels = new Set(['对话', '对话模式', 'chat', 'chat mode']);
+      const chatBtn = allToggles.find(el => {{
+        const t = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const a = String(el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        return el.children.length <= 3 && (chatLabels.has(t) || chatLabels.has(a));
+      }});
+      if (chatBtn) {{
+        clickMouse(chatBtn);
+        return JSON.stringify({{ applied: true, needs_settle: true, note: 'switched back to chat/default toggle' }});
+      }}
+    }}
     return JSON.stringify({{ applied: true, note: 'default mode active' }});
   }}
   function isConversationItem(el) {{
@@ -696,7 +769,24 @@ pub fn js_open_model_picker(overrides: &SelectorOverrides, model_raw: &str) -> S
   const hasHighToken = /\b(?:ultra|xhigh|high|max|pro)\b/.test(curLower) || curText.includes('超高') || curText.includes('高') || curText.includes('深度思考');
   const hasLowToken = /\b(?:low|lite|flash|fast|quick)\b/.test(curLower) || curText.includes('低') || curText.includes('快速') || curText.includes('极速');
   if (wantsHighest) {{
-    if (hasHighToken && !hasLowToken && (curLower.includes('ultra') || curLower.includes('xhigh') || curText.includes('超高') || curLower.includes('3 pro') || curLower.includes('pro high'))) {{
+    if (!hasLowToken && (
+      curLower === 'neon'
+      || curLower.startsWith('neon ')
+      || curText.startsWith('氖')
+      || (hasHighToken && (
+        curLower.includes('ultra')
+        || curLower.includes('xhigh')
+        || curText.includes('超高')
+        || curLower.includes('3 pro')
+        || curLower.includes('pro high')
+        || curLower.includes('neon high')
+        || curText.includes('Neon 高')
+        || curText.includes('氖 高')
+        || curLower.includes('helium high')
+        || curText.includes('Helium 高')
+        || curText.includes('氦 高')
+      ))
+    )) {{
       return JSON.stringify({{ applied: true, note: 'already on highest-tier model: ' + curText }});
     }}
   }} else {{
@@ -713,7 +803,11 @@ pub fn js_open_model_picker(overrides: &SelectorOverrides, model_raw: &str) -> S
       }}
     }}
   }}
-  btn.el.click();
+  const alreadyOpen = queryAllDeep('.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .mat-mdc-menu-content button, bard-mode-switcher-menu button')
+    .some(isNotHidden);
+  if (!alreadyOpen) {{
+    btn.el.click();
+  }}
   return JSON.stringify({{ applied: false, menu_opened: true, note: 'opened model picker from: ' + curText }});
 }})()"#
     )
@@ -722,7 +816,7 @@ pub fn js_open_model_picker(overrides: &SelectorOverrides, model_raw: &str) -> S
 /// Step 2 of Gemini Web model selection: pick the highest-scoring matching option inside
 /// the opened menu, preferring higher-tier variants (`Ultra`/`XHigh`/`High`/`高`/`Pro`)
 /// unless a fast/low tier was explicitly requested.
-pub fn js_pick_model_option(model_raw: &str) -> String {
+pub fn js_pick_model_option(model_raw: &str, close_on_miss: bool) -> String {
     let candidates = json!(crate::models::model_candidate_labels(model_raw));
     let req_lower = model_raw.trim().to_ascii_lowercase();
     let wants_low = ["flash", "fast", "low", "lite", "低", "快速", "极速"]
@@ -734,9 +828,17 @@ pub fn js_pick_model_option(model_raw: &str) -> String {
   {COMMON_HELPERS}
   const labels = {candidates};
   const wantsLow = {wants_low};
-  const all = queryAllDeep('[role="menuitemradio"], [role="menuitem"], [role="option"], [role="radio"], mat-option, [role="listbox"] button, .cdk-overlay-pane button, .cdk-overlay-pane [tabindex="0"]');
-  const vis = all.filter(isVisible);
-  const items = vis.length > 0 ? vis : all.filter(isNotHidden);
+  const closeOnMiss = {close_on_miss};
+  const all = queryAllDeep('.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"], .cdk-overlay-container mat-option, .cdk-overlay-container button, .mat-mdc-menu-content button, .mat-mdc-menu-item, bard-mode-switcher-menu [role="menuitemradio"], bard-mode-switcher-menu [role="menuitem"], bard-mode-switcher-menu button, [role="menuitemradio"], [role="menuitem"], [role="option"], [role="radio"], mat-option');
+  const isComposerChrome = el => {{
+    if (!el) return true;
+    if (el.closest && el.closest('input-area-v2, rich-textarea, nav, aside, bard-sidenav, header, model-response, user-query')) return true;
+    if (el.matches && el.matches('button[data-test-id*="bard-mode" i]')) return true;
+    const lbl = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return lbl === '发送' || lbl === 'send' || lbl.includes('上传') || lbl.includes('upload') || lbl.includes('语音输入') || lbl.includes('microphone');
+  }};
+  const vis = all.filter(el => isVisible(el) && !isComposerChrome(el));
+  const items = vis.length > 0 ? vis : all.filter(el => isNotHidden(el) && !isComposerChrome(el));
   const seen = [];
   for (const el of items) {{
     const txt = String(el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
@@ -776,10 +878,12 @@ pub fn js_pick_model_option(model_raw: &str) -> String {
   }}
   if (best) {{
     best.el.click();
-    return JSON.stringify({{ applied: true, note: 'selected model: ' + best.txt + ' (score=' + best.score + ')' }});
+    return JSON.stringify({{ applied: true, available_count: seen.length, note: 'selected model: ' + best.txt + ' (score=' + best.score + ')' }});
   }}
-  document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', code: 'Escape', bubbles: true }}));
-  return JSON.stringify({{ applied: false, note: 'model option not found; available=[' + seen.slice(0, 12).join(', ') + ']' }});
+  if (closeOnMiss) {{
+    document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', code: 'Escape', bubbles: true }}));
+  }}
+  return JSON.stringify({{ applied: false, available_count: seen.length, note: 'model option not found; available=[' + seen.slice(0, 12).join(', ') + ']' }});
 }})()"#
     )
 }
@@ -1052,7 +1156,7 @@ pub fn js_sync_input_exact(overrides: &SelectorOverrides, expected_text: &str) -
     )
 }
 
-/// Click Send button (with safe Enter key fallback only if button absent/disabled).
+/// Click Send button (with safe Enter key fallback only if button absent; never fakes success when send is disabled).
 pub fn js_submit(overrides: &SelectorOverrides) -> String {
     let ov = selector_arrays_js(overrides);
     format!(
@@ -1060,23 +1164,29 @@ pub fn js_submit(overrides: &SelectorOverrides) -> String {
   {ov}
   {COMMON_HELPERS}
   const btn = findSendBtn();
-  if (btn && !btn.el.disabled && btn.el.getAttribute('aria-disabled') !== 'true') {{
+  if (btn) {{
+    const isDisabled = !!btn.el.disabled || btn.el.getAttribute('aria-disabled') === 'true';
+    if (isDisabled) {{
+      return JSON.stringify({{ ok: false, send_disabled: true, error: 'send button is still disabled (attachment upload or input pending)' }});
+    }}
     const r = btn.el.getBoundingClientRect();
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
-    btn.el.dispatchEvent(new PointerEvent('pointerover', {{ bubbles: true, clientX: cx, clientY: cy }}));
-    btn.el.dispatchEvent(new MouseEvent('mouseover', {{ bubbles: true, clientX: cx, clientY: cy }}));
+    try {{
+      btn.el.dispatchEvent(new PointerEvent('pointerover', {{ bubbles: true, clientX: cx, clientY: cy }}));
+      btn.el.dispatchEvent(new MouseEvent('mouseover', {{ bubbles: true, clientX: cx, clientY: cy }}));
+    }} catch (_) {{}}
     btn.el.click();
-    return JSON.stringify({{ ok: true, method: 'click:' + btn.selector }});
+    return JSON.stringify({{ ok: true, send_disabled: false, method: 'click:' + btn.selector }});
   }}
   const inp = findInput();
   if (inp) {{
     inp.el.focus();
     inp.el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }}));
     inp.el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', bubbles: true }}));
-    return JSON.stringify({{ ok: true, method: 'enter_fallback' }});
+    return JSON.stringify({{ ok: true, send_disabled: false, method: 'enter_fallback' }});
   }}
-  return JSON.stringify({{ ok: false, error: 'neither send button nor input found' }});
+  return JSON.stringify({{ ok: false, send_disabled: false, error: 'neither send button nor input found' }});
 }})()"#
     )
 }
@@ -1140,11 +1250,91 @@ pub fn js_poll_response(overrides: &SelectorOverrides) -> String {
     return out;
   }};
   const hasCodeBlock = !!(lastNode && lastNode.querySelector && lastNode.querySelector('code-block, pre code, .code-block'));
-  const text = lastNode
+  let text = lastNode
     ? (hasCodeBlock
         ? serializeVisible(lastNode).replace(/\n{{3,}}/g, '\n\n').trim()
         : ((lastNode.innerText || '').trim() || (lastNode.textContent || '').trim()))
     : '';
+  // Canvas / Immersive Editor / Task artifact extraction (matches open side panels & sibling code cards).
+  const extractCanvasArtifacts = () => {{
+    const inpHit = findInput();
+    const inpEl = inpHit ? inpHit.el : null;
+    const parts = [];
+    const seenSigs = new Set();
+    const compactSig = s => String(s || '').replace(/\s+/g, '').slice(0, 120);
+    const baseSig = compactSig(text);
+    const pushPart = raw => {{
+      const cleaned = String(raw || '').replace(/\r\n/g, '\n').replace(/\n{{3,}}/g, '\n\n').trim();
+      if (!cleaned) return;
+      const sig = compactSig(cleaned);
+      if (!sig || (baseSig && (baseSig.includes(sig) || sig.includes(baseSig.slice(0, 80))))) return;
+      if (seenSigs.has(sig)) return;
+      seenSigs.add(sig);
+      parts.push(cleaned);
+    }};
+    const panelSels = [
+      'immersive-editor',
+      'code-immersive-panel',
+      'immersive-panel',
+      'canvas-panel',
+      'canvas-editor',
+      'artifact-viewer',
+      'extended-response-panel',
+      '[data-test-id*="immersive" i]',
+      '[data-test-id*="canvas" i]',
+      '[data-test-id*="artifact-content" i]',
+      '.cm-content',
+      '.monaco-editor .view-lines'
+    ];
+    for (const sel of panelSels) {{
+      try {{
+        for (const el of queryAllDeep(sel)) {{
+          if (!isNotHidden(el)) continue;
+          if (el.closest && el.closest('user-query, nav, aside, bard-sidenav, header')) continue;
+          if (inpEl && (el === inpEl || el.contains(inpEl) || inpEl.contains(el))) continue;
+          if (el.matches && (el.matches('.cm-content') || el.matches('.monaco-editor .view-lines'))) {{
+            const lines = Array.from(el.querySelectorAll('.cm-line, .view-line'))
+              .map(l => String(l.innerText || l.textContent || ''));
+            pushPart(lines.length > 0 ? lines.join('\n') : (el.innerText || el.textContent || ''));
+          }} else if (el.querySelector && el.querySelector('.cm-content')) {{
+            const cm = el.querySelector('.cm-content');
+            const lines = Array.from(cm.querySelectorAll('.cm-line'))
+              .map(l => String(l.innerText || l.textContent || ''));
+            pushPart(lines.length > 0 ? lines.join('\n') : (cm.innerText || cm.textContent || ''));
+          }} else if (el.querySelector && el.querySelector('code-block, pre code, .code-block')) {{
+            pushPart(serializeVisible(el));
+          }} else {{
+            pushPart(serializeVisible(el));
+          }}
+        }}
+      }} catch (_) {{}}
+    }}
+    if (lastNode) {{
+      const scope = (lastNode.closest && lastNode.closest('model-response, [data-test-id*="model-response" i], [data-test-id*="task-response" i]')) || lastNode.parentElement;
+      if (scope && scope !== lastNode && scope.querySelectorAll) {{
+        for (const cb of scope.querySelectorAll('code-block, pre, .code-block')) {{
+          if (lastNode.contains && lastNode.contains(cb)) continue;
+          if (cb.closest && cb.closest('user-query, nav, aside, bard-sidenav')) continue;
+          const fenced = extractCodeFence(cb);
+          if (fenced) pushPart(fenced);
+        }}
+      }}
+    }}
+    return parts.join('\n\n');
+  }};
+  const canvasText = extractCanvasArtifacts();
+  if (canvasText) {{
+    text = text ? (text + '\n\n' + canvasText) : canvasText;
+  }}
+  // Task mode active progress indicator guard (only when no completion button is displayed).
+  const hasDoneBtn = queryAllDeep('button, [role="button"]')
+    .filter(el => isNotHidden(el) && !el.closest('nav, aside, bard-sidenav, model-response, user-query'))
+    .some(el => {{
+      const t = String(el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
+      return t === '完成' || t === 'done';
+    }});
+  const taskRunning = !hasDoneBtn && queryAllDeep('model-response [role="progressbar"], model-response mat-progress-bar, [data-test-id*="task-running" i]')
+    .some(el => isNotHidden(el) && !el.closest('user-query, nav, aside, bard-sidenav'));
   const driveLinks = [];
   const seenDrive = new Set();
   const trimTrail = (u) => String(u || '').replace(/[.,;:!?'"`*\)\]>}}。，；：！？”’）】」』、》]+$/g, '');
@@ -1214,7 +1404,7 @@ pub fn js_poll_response(overrides: &SelectorOverrides) -> String {
   return JSON.stringify({{
     url,
     remote_id: extractRemoteId(url),
-    generating: !!stop,
+    generating: !!(stop || taskRunning),
     response_count: resps.nodes.length,
     text,
     drive_links: driveLinks,
@@ -1476,15 +1666,25 @@ pub fn js_read_gdoc_fallback() -> String {
 }
 
 /// Count visible attachment preview chips/thumbnails inside Gemini Web's composer region.
-pub fn js_count_attachments(overrides: &SelectorOverrides) -> String {
+pub fn js_count_attachments(
+    overrides: &SelectorOverrides,
+    expected_filename: Option<&str>,
+) -> String {
     let ov = selector_arrays_js(overrides);
+    let exp_lit = expected_filename
+        .map(js_str)
+        .unwrap_or_else(|| "null".to_string());
     format!(
         r#"(() => {{
   {ov}
   {COMMON_HELPERS}
+  const expectedName = {exp_lit};
+  const expLower = expectedName ? String(expectedName).trim().toLowerCase() : '';
+  const excluded = 'model-response, user-query, nav, aside, bard-sidenav, header';
   const sels = [
     'uploader-file-preview',
     'uploader-file-preview-container',
+    'uploader-file-preview-list > *',
     'file-preview',
     'image-preview',
     '.file-preview',
@@ -1492,30 +1692,87 @@ pub fn js_count_attachments(overrides: &SelectorOverrides) -> String {
     '[data-test-id*="file-preview" i]',
     '[data-test-id*="image-preview" i]',
     '[data-test-id*="attachment-chip" i]',
+    '[data-test-id*="uploaded-file" i]',
+    '[class*="file-preview" i]',
+    '[class*="image-preview" i]',
+    '[class*="attachment-preview" i]',
+    '[class*="attachment-chip" i]',
+    '[class*="file-chip" i]',
     'input-area-v2 img[src^="blob:"]',
     'input-area-v2 img[src^="data:image/"]',
+    'img[src^="blob:"]',
+    'img[src^="data:image/"]',
     'button[aria-label*="Remove file" i]',
     'button[aria-label*="Remove image" i]',
     'button[aria-label*="Remove attachment" i]',
+    'button[aria-label*="Cancel upload" i]',
+    'button[aria-label*="取消上传"]',
     'button[aria-label*="移除"]',
     'button[aria-label*="删除附件"]',
     'button[aria-label*="删除文件"]',
     'button[aria-label*="删除图片"]'
   ];
-  const seen = new Set();
+  const matchedSet = new Set();
   for (const sel of sels) {{
     try {{
       for (const el of queryAllDeep(sel)) {{
-        if (el.closest('model-response, user-query, nav, aside, bard-sidenav')) continue;
-        if (isNotHidden(el)) seen.add(el);
+        if (el.closest && el.closest(excluded)) continue;
+        if (isNotHidden(el)) matchedSet.add(el);
       }}
     }} catch (_) {{}}
   }}
-  const busy = queryAllDeep('input-area-v2 [role="progressbar"], input-area-v2 mat-progress-bar, input-area-v2 mat-spinner, uploader-file-preview [role="progressbar"]')
-    .some(el => isNotHidden(el));
+  // Deduplicate ancestor/descendant preview nodes so each logical attachment chip counts as 1.
+  const topNodes = [];
+  for (const el of matchedSet) {{
+    let hasMatchedAncestor = false;
+    let p = el.parentElement;
+    while (p) {{
+      if (matchedSet.has(p)) {{ hasMatchedAncestor = true; break; }}
+      p = p.parentElement;
+    }}
+    if (!hasMatchedAncestor) topNodes.push(el);
+  }}
+  let matchedFilename = false;
+  if (expLower) {{
+    for (const el of topNodes) {{
+      const blob = [
+        el.innerText || el.textContent || '',
+        el.getAttribute && (el.getAttribute('title') || ''),
+        el.getAttribute && (el.getAttribute('alt') || ''),
+        el.getAttribute && (el.getAttribute('aria-label') || '')
+      ].join(' ').toLowerCase();
+      if (blob.includes(expLower)) {{ matchedFilename = true; break; }}
+      if (el.querySelectorAll) {{
+        for (const sub of el.querySelectorAll('[title], [alt], [aria-label]')) {{
+          const s = [sub.getAttribute('title') || '', sub.getAttribute('alt') || '', sub.getAttribute('aria-label') || ''].join(' ').toLowerCase();
+          if (s.includes(expLower)) {{ matchedFilename = true; break; }}
+        }}
+        if (matchedFilename) break;
+      }}
+    }}
+  }}
+  const busy = queryAllDeep('[role="progressbar"], mat-progress-bar, mat-spinner, mat-progress-spinner, [class*="uploading" i], [class*="upload-progress" i], [aria-busy="true"], [data-test-id*="upload-progress" i]')
+    .some(el => isNotHidden(el) && !(el.closest && el.closest(excluded)));
+  let uploadError = null;
+  const errWords = ['failed to upload', 'unable to upload', "can't upload", 'file limit', 'maximum', '上传失败', '无法上传', '超出限制', '最多'];
+  for (const toast of queryAllDeep('mat-snack-bar-container, [role="alert"], .error-banner')) {{
+    if (!isVisible(toast)) continue;
+    const raw = String(toast.innerText || toast.textContent || '').replace(/\s+/g, ' ').trim();
+    const low = raw.toLowerCase();
+    if (raw && errWords.some(w => low.includes(w))) {{
+      uploadError = raw.slice(0, 160);
+      break;
+    }}
+  }}
   const send = findSendBtn();
   const sendReady = !!(send && !send.el.disabled && send.el.getAttribute('aria-disabled') !== 'true');
-  return JSON.stringify({{ count: seen.size, busy, send_ready: sendReady }});
+  return JSON.stringify({{
+    count: topNodes.length,
+    busy,
+    send_ready: sendReady,
+    matched_filename: matchedFilename,
+    upload_error: uploadError
+  }});
 }})()"#
     )
 }
@@ -1569,7 +1826,7 @@ pub fn js_attach_file(
     return JSON.stringify({{ ok: true, method: 'clipboard_paste' }});
   }}
   if (tier === 'drop') {{
-    const target = el.closest('input-area-v2, rich-textarea, form') || el.parentElement || el;
+    const target = el.closest('input-area-v2, uploader, .input-area-container, rich-textarea, form') || el.parentElement || el;
     target.dispatchEvent(new DragEvent('dragenter', {{ dataTransfer: dt, bubbles: true, cancelable: true }}));
     target.dispatchEvent(new DragEvent('dragover', {{ dataTransfer: dt, bubbles: true, cancelable: true }}));
     target.dispatchEvent(new DragEvent('drop', {{ dataTransfer: dt, bubbles: true, cancelable: true }}));
@@ -1585,6 +1842,7 @@ pub fn js_attach_file(
       return isImg ? acc.includes('image') || acc.includes('*/*') : !acc.startsWith('image/') || acc.includes('*/*');
     }}) || inputs[0];
     if (!chosen) return JSON.stringify({{ ok: false, error: 'no file input element available' }});
+    try {{ chosen.value = ''; }} catch (_) {{}}
     chosen.files = dt.files;
     chosen.dispatchEvent(new Event('input', {{ bubbles: true }}));
     chosen.dispatchEvent(new Event('change', {{ bubbles: true }}));
@@ -1643,22 +1901,6 @@ function setAngularValue(el, val) {
     return true;
   }
   return false;
-}
-function clickMouse(el) {
-  if (!el) return;
-  const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2;
-  const cy = r.top + r.height / 2;
-  el.scrollIntoView({ block: 'center', behavior: 'instant' });
-  try {
-    el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, pointerType: 'mouse' }));
-    el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
-    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, pointerType: 'mouse' }));
-    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 }));
-    el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, pointerType: 'mouse' }));
-    el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 }));
-  } catch (_) {}
-  el.click();
 }
 function labelForField(el) {
   const parts = [];

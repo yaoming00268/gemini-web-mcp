@@ -377,6 +377,35 @@ impl Drop for TabCloseGuard<'_> {
     }
 }
 
+/// Temporarily un-suspend WebView2 compositing/timers for a hidden tab inside the
+/// still-hidden parent window so Chromium does not throttle image decoding, Angular
+/// overlay portals, or click/submit transitions.
+struct UiOpGuard<'a> {
+    proxy: &'a EventLoopProxy<GuiEvent>,
+    conv_id: String,
+}
+
+impl<'a> UiOpGuard<'a> {
+    fn acquire(proxy: &'a EventLoopProxy<GuiEvent>, conv_id: &str) -> Self {
+        let _ = proxy.send_event(GuiEvent::BeginUiOp {
+            conv_id: conv_id.to_string(),
+        });
+        thread::sleep(Duration::from_millis(150));
+        Self {
+            proxy,
+            conv_id: conv_id.to_string(),
+        }
+    }
+}
+
+impl Drop for UiOpGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.proxy.send_event(GuiEvent::EndUiOp {
+            conv_id: self.conv_id.clone(),
+        });
+    }
+}
+
 fn validate_gemini_url(url_s: &str) -> Result<String> {
     let trimmed = url_s.trim();
     let parsed = url::Url::parse(trimmed).map_err(|e| anyhow::anyhow!("invalid URL '{trimmed}': {e}"))?;
@@ -435,6 +464,12 @@ enum GuiEvent {
         reply: Sender<Result<Vec<u8>>>,
     },
     FinishScreenshotCapture {
+        conv_id: String,
+    },
+    BeginUiOp {
+        conv_id: String,
+    },
+    EndUiOp {
         conv_id: String,
     },
     EvalConsoleJs(String),
@@ -864,6 +899,7 @@ impl BrowserDriver for WryDriverHandle {
         overrides: &SelectorOverrides,
         mode: &TaskMode,
     ) -> Result<ModeSwitchReport> {
+        let _ui_guard = UiOpGuard::acquire(&self.proxy, conv_id);
         let attempts = match mode {
             TaskMode::Default => 1,
             TaskMode::Task => 10,
@@ -978,25 +1014,48 @@ impl BrowserDriver for WryDriverHandle {
         overrides: &SelectorOverrides,
         model: &str,
     ) -> Result<ModeSwitchReport> {
+        let _ui_guard = UiOpGuard::acquire(&self.proxy, conv_id);
         let mut last_note = String::from("model check completed");
-        for attempt in 0..6 {
+        for attempt in 0..4 {
             let v = self.eval_json(conv_id, bridge_js::js_open_model_picker(overrides, model))?;
             if v.get("menu_opened").and_then(|x| x.as_bool()).unwrap_or(false) {
-                thread::sleep(Duration::from_millis(380));
-                let v2 = self.eval_json(conv_id, bridge_js::js_pick_model_option(model))?;
-                let applied = v2.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
-                let note = v2
-                    .get("note")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("model picker completed")
-                    .to_string();
-                if applied {
-                    thread::sleep(Duration::from_millis(450));
-                    return Ok(ModeSwitchReport { applied: true, note });
+                let mut menu_saw_options = false;
+                for pick_poll in 0..6 {
+                    thread::sleep(Duration::from_millis(350));
+                    let is_last_poll = pick_poll == 5;
+                    let v2 = self.eval_json(
+                        conv_id,
+                        bridge_js::js_pick_model_option(model, is_last_poll),
+                    )?;
+                    let applied = v2.get("applied").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let avail_count = v2
+                        .get("available_count")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let note = v2
+                        .get("note")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("model picker completed")
+                        .to_string();
+                    if applied {
+                        thread::sleep(Duration::from_millis(400));
+                        return Ok(ModeSwitchReport { applied: true, note });
+                    }
+                    last_note = note;
+                    if avail_count > 0 {
+                        menu_saw_options = true;
+                        if !is_last_poll {
+                            // Menu mounted options, none matched: close cleanly before next attempt.
+                            let _ = self.eval_json(
+                                conv_id,
+                                bridge_js::js_pick_model_option(model, true),
+                            );
+                        }
+                        break;
+                    }
                 }
-                last_note = note;
-                if attempt + 1 < 6 {
-                    thread::sleep(Duration::from_millis(400));
+                if attempt + 1 < 4 {
+                    thread::sleep(Duration::from_millis(if menu_saw_options { 300 } else { 450 }));
                     continue;
                 }
                 return Ok(ModeSwitchReport { applied: false, note: last_note });
@@ -1011,7 +1070,7 @@ impl BrowserDriver for WryDriverHandle {
                 return Ok(ModeSwitchReport { applied, note });
             }
             last_note = note;
-            if attempt + 1 < 6 {
+            if attempt + 1 < 4 {
                 thread::sleep(Duration::from_millis(400));
             }
         }
@@ -1076,15 +1135,107 @@ impl BrowserDriver for WryDriverHandle {
     }
 
     fn submit(&self, conv_id: &str, overrides: &SelectorOverrides) -> Result<()> {
-        let v = self.eval_json(conv_id, bridge_js::js_submit(overrides))?;
-        if !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
-            let err = v
-                .get("error")
-                .and_then(|x| x.as_str())
-                .unwrap_or("submit failed");
-            anyhow::bail!("{err}");
+        let _ui_guard = UiOpGuard::acquire(&self.proxy, conv_id);
+        // Wait up to 30s if an attachment upload is still in progress before clicking Send.
+        for _ in 0..60 {
+            match self.eval_json(conv_id, bridge_js::js_count_attachments(overrides, None)) {
+                Ok(st) => {
+                    let busy = st.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if !busy {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+            thread::sleep(Duration::from_millis(500));
         }
-        Ok(())
+
+        let initial_input = self
+            .read_input_text(conv_id, overrides)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let initial_len = initial_input.chars().count();
+        let baseline_poll = self.poll_response(conv_id, overrides).ok();
+        let baseline_resp_count = baseline_poll.as_ref().map_or(0, |p| p.response_count);
+
+        let mut dispatches = 0usize;
+        let mut disabled_waits = 0usize;
+        let mut last_err = String::from("submit failed");
+        while dispatches < 3 && disabled_waits < 15 {
+            let v = self.eval_json(conv_id, bridge_js::js_submit(overrides))?;
+            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            let send_disabled = v
+                .get("send_disabled")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if !ok {
+                last_err = v
+                    .get("error")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("submit failed")
+                    .to_string();
+                if send_disabled {
+                    disabled_waits += 1;
+                    thread::sleep(Duration::from_millis(1000));
+                    continue;
+                }
+                anyhow::bail!("{last_err}");
+            }
+            dispatches += 1;
+            thread::sleep(Duration::from_millis(900));
+
+            // Verify at least one post-submit transition occurred so we never wait 480s on a dead click.
+            let poll = self.poll_response(conv_id, overrides).ok();
+            let cur_input = self
+                .read_input_text(conv_id, overrides)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let cur_len = cur_input.chars().count();
+            let input_cleared = initial_len > 0 && (cur_len == 0 || cur_len * 2 < initial_len);
+            let generating = poll.as_ref().is_some_and(|p| p.generating);
+            let got_remote = poll.as_ref().is_some_and(|p| p.remote_id.is_some());
+            let resp_grew = poll
+                .as_ref()
+                .is_some_and(|p| p.response_count > baseline_resp_count);
+            if input_cleared || generating || got_remote || resp_grew {
+                return Ok(());
+            }
+            last_err = format!(
+                "submit did not trigger generation or clear composer (attempt {dispatches}/3, composer_len={cur_len})"
+            );
+            if dispatches == 2 {
+                // On final retry try Enter key directly on the composer in case the button click was intercepted.
+                let _ = self.eval_json(
+                    conv_id,
+                    r#"(() => {
+  const el = document.querySelector('div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], textarea');
+  if (el) {
+    el.focus();
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+  }
+  return JSON.stringify({ ok: true });
+})()"#.to_string(),
+                );
+                thread::sleep(Duration::from_millis(900));
+                let poll2 = self.poll_response(conv_id, overrides).ok();
+                let cur_len2 = self
+                    .read_input_text(conv_id, overrides)
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .count();
+                if cur_len2 == 0
+                    || cur_len2 * 2 < initial_len
+                    || poll2.as_ref().is_some_and(|p| p.generating || p.remote_id.is_some() || p.response_count > baseline_resp_count)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        anyhow::bail!("{last_err}")
     }
 
     fn poll_response(&self, conv_id: &str, overrides: &SelectorOverrides) -> Result<PollResponse> {
@@ -1167,14 +1318,17 @@ impl BrowserDriver for WryDriverHandle {
                 bytes.len()
             );
         }
+        let _ui_guard = UiOpGuard::acquire(&self.proxy, conv_id);
         let b64 = encode_base64(bytes);
-        let before_val = self.eval_json(conv_id, bridge_js::js_count_attachments(overrides))?;
+        let before_val =
+            self.eval_json(conv_id, bridge_js::js_count_attachments(overrides, Some(filename)))?;
         let before = before_val
             .get("count")
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
 
-        let mut last_err = String::new();
+        let accept_polls = if bytes.len() > 400_000 { 20 } else { 15 };
+        let mut tier_notes: Vec<String> = Vec::new();
         for tier in ["paste", "drop", "file_input"] {
             let res = self.eval_json_timeout(
                 conv_id,
@@ -1182,11 +1336,12 @@ impl BrowserDriver for WryDriverHandle {
                 Duration::from_secs(45),
             )?;
             if !res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
-                last_err = res
+                let err = res
                     .get("error")
                     .and_then(|x| x.as_str())
                     .unwrap_or("attach script failed")
                     .to_string();
+                tier_notes.push(format!("{tier} ({err})"));
                 continue;
             }
             let method = res
@@ -1195,37 +1350,83 @@ impl BrowserDriver for WryDriverHandle {
                 .unwrap_or(tier)
                 .to_string();
 
-            // Wait up to ~2.4s to verify Gemini Web accepted the file (preview chip count rose or upload started).
+            // Wait up to 6s (8s for >400 KB) to verify Gemini Web accepted the file.
             let mut accepted = false;
-            for _ in 0..8 {
-                thread::sleep(Duration::from_millis(300));
-                if let Ok(st) = self.eval_json(conv_id, bridge_js::js_count_attachments(overrides)) {
+            let mut upload_err_seen: Option<String> = None;
+            for _ in 0..accept_polls {
+                thread::sleep(Duration::from_millis(400));
+                if let Ok(st) = self.eval_json(
+                    conv_id,
+                    bridge_js::js_count_attachments(overrides, Some(filename)),
+                ) {
                     let count = st.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
                     let busy = st.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
-                    if count > before || busy {
+                    let matched_name = st
+                        .get("matched_filename")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let err_msg = st
+                        .get("upload_error")
+                        .and_then(|x| x.as_str())
+                        .map(String::from);
+                    if count > before || busy || matched_name {
                         accepted = true;
+                        break;
+                    }
+                    if let Some(em) = err_msg {
+                        upload_err_seen = Some(em);
                         break;
                     }
                 }
             }
             if !accepted {
-                last_err = format!("'{method}' dispatched but no attachment preview appeared");
+                let reason = upload_err_seen
+                    .map(|e| format!("upload error: {e}"))
+                    .unwrap_or_else(|| "no attachment preview appeared".to_string());
+                tier_notes.push(format!("{method} ({reason})"));
                 continue;
             }
 
-            // Wait up to 20s for upload progress bar to finish before typing/submitting.
-            for _ in 0..40 {
-                if let Ok(st) = self.eval_json(conv_id, bridge_js::js_count_attachments(overrides)) {
+            // Wait up to 45s for upload progress bar to finish before typing/submitting.
+            let mut post_err: Option<String> = None;
+            for _ in 0..90 {
+                if let Ok(st) = self.eval_json(
+                    conv_id,
+                    bridge_js::js_count_attachments(overrides, Some(filename)),
+                ) {
                     let busy = st.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if let Some(em) = st.get("upload_error").and_then(|x| x.as_str()) {
+                        post_err = Some(em.to_string());
+                        break;
+                    }
                     if !busy {
                         break;
                     }
                 }
                 thread::sleep(Duration::from_millis(500));
             }
+            if let Some(em) = post_err {
+                tier_notes.push(format!("{method} (upload error after progress: {em})"));
+                continue;
+            }
+            // Re-verify the preview chip still exists once uploading settles.
+            if let Ok(st) = self.eval_json(
+                conv_id,
+                bridge_js::js_count_attachments(overrides, Some(filename)),
+            ) {
+                let count = st.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                let matched_name = st
+                    .get("matched_filename")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if count <= before && !matched_name {
+                    tier_notes.push(format!("{method} (upload disappeared after progress)"));
+                    continue;
+                }
+            }
             return Ok(method);
         }
-        anyhow::bail!("failed to attach '{filename}': {last_err}")
+        anyhow::bail!("failed to attach '{filename}': {}", tier_notes.join("; "))
     }
 
     fn invoke_skill(
@@ -2403,6 +2604,42 @@ pub fn run_gui(cfg: AppConfig, start_hidden: bool) -> Result<()> {
                     }
                 }
                 GuiEvent::FinishScreenshotCapture { conv_id } => {
+                    if let Some(cnt) = capturing_tabs.get_mut(&conv_id) {
+                        if *cnt <= 1 {
+                            capturing_tabs.remove(&conv_id);
+                        } else {
+                            *cnt -= 1;
+                        }
+                    }
+                    sync_tabs_layer(
+                        &console_wv,
+                        &tabs,
+                        &capturing_tabs,
+                        active_tab_id.as_deref(),
+                        window_visible.load(Ordering::Relaxed),
+                        viewport_visible,
+                        store.config().render_inactive_tabs,
+                        viewport_rect,
+                        &store,
+                    );
+                }
+                GuiEvent::BeginUiOp { conv_id } => {
+                    if tabs.contains_key(&conv_id) {
+                        *capturing_tabs.entry(conv_id).or_insert(0) += 1;
+                        sync_tabs_layer(
+                            &console_wv,
+                            &tabs,
+                            &capturing_tabs,
+                            active_tab_id.as_deref(),
+                            window_visible.load(Ordering::Relaxed),
+                            viewport_visible,
+                            store.config().render_inactive_tabs,
+                            viewport_rect,
+                            &store,
+                        );
+                    }
+                }
+                GuiEvent::EndUiOp { conv_id } => {
                     if let Some(cnt) = capturing_tabs.get_mut(&conv_id) {
                         if *cnt <= 1 {
                             capturing_tabs.remove(&conv_id);

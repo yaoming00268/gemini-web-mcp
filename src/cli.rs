@@ -182,6 +182,9 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             if has_flag(rest, "--strict-attachments") {
                 body["strict_attachments"] = json!(true);
             }
+            if has_flag(rest, "--no-strict-attachments") {
+                body["strict_attachments"] = json!(false);
+            }
             if let Some(v) = flag_val(rest, "--upstream-mode") {
                 body["upstream_mode"] = json!(v);
             }
@@ -318,6 +321,16 @@ pub fn run_cli(cfg: &AppConfig, args: &[String]) -> Result<()> {
             let atts = collect_attachment_flags(&rest[1..]);
             if !atts.is_empty() {
                 body["attachments"] = json!(atts);
+            }
+            let dirs = collect_multi_flag(&rest[1..], "--attach-dir");
+            if !dirs.is_empty() {
+                body["attach_dirs"] = json!(dirs);
+            }
+            if has_flag(&rest[1..], "--strict-attachments") {
+                body["strict_attachments"] = json!(true);
+            }
+            if has_flag(&rest[1..], "--no-strict-attachments") {
+                body["strict_attachments"] = json!(false);
             }
             let skills = collect_multi_flag(&rest[1..], "--skill");
             if !skills.is_empty() {
